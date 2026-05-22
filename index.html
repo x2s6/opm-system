@@ -1,2046 +1,1680 @@
-// ============================================================
-// FILE: package.json
-// ============================================================
-{
-  "name": "opm-institutional-performance-system",
-  "version": "3.0.0",
-  "description": "نظام إدارة الأداء المؤسسي — Institutional Performance Management System",
-  "main": "server/index.js",
-  "scripts": {
-    "start": "node server/index.js",
-    "dev": "nodemon server/index.js",
-    "build": "npm run build:css && npm run build:js",
-    "build:css": "postcss src/css/main.css -o public/css/main.min.css",
-    "build:js": "esbuild src/js/app.js --bundle --minify --outfile=public/js/app.min.js",
-    "lint": "eslint src/js/**/*.js",
-    "test": "jest --coverage",
-    "pm2:start": "pm2 start ecosystem.config.js",
-    "pm2:stop": "pm2 stop opm-system",
-    "pm2:restart": "pm2 restart opm-system",
-    "db:migrate": "node server/db/migrate.js",
-    "db:seed": "node server/db/seed.js",
-    "db:backup": "bash scripts/backup.sh"
-  },
-  "dependencies": {
-    "bcryptjs": "^2.4.3",
-    "compression": "^1.7.4",
-    "connect-mysql-session": "^1.0.4",
-    "cors": "^2.8.5",
-    "dotenv": "^16.3.1",
-    "express": "^4.18.2",
-    "express-rate-limit": "^7.1.5",
-    "express-session": "^1.17.3",
-    "express-validator": "^7.0.1",
-    "helmet": "^7.1.0",
-    "morgan": "^1.10.0",
-    "multer": "^1.4.5-lts.1",
-    "mysql2": "^3.6.5",
-    "uuid": "^9.0.0",
-    "winston": "^3.11.0",
-    "xss": "^1.0.14"
-  },
-  "devDependencies": {
-    "esbuild": "^0.19.11",
-    "eslint": "^8.56.0",
-    "jest": "^29.7.0",
-    "nodemon": "^3.0.2",
-    "postcss": "^8.4.32",
-    "postcss-cli": "^11.0.0",
-    "supertest": "^6.3.3"
-  },
-  "engines": {
-    "node": ">=20.0.0",
-    "npm": ">=10.0.0"
-  },
-  "keywords": ["opm", "performance", "arabic", "rtl", "institutional", "management"],
-  "author": "OPM Development Team",
-  "license": "MIT"
-}
-
-
-// ============================================================
-// FILE: .env.example
-// ============================================================
-# =============================================
-# نظام الأداء المؤسسي — Environment Variables
-# انسخ هذا الملف إلى .env وعدّل القيم
-# =============================================
-
-# Application
-APP_NAME="نظام إدارة الأداء المؤسسي"
-APP_ENV=production
-APP_PORT=3000
-APP_URL=http://192.168.68.100
-APP_LANG=ar
-APP_TIMEZONE=Asia/Baghdad
-
-# Database
-DB_HOST=127.0.0.1
-DB_PORT=3306
-DB_NAME=opm_system
-DB_USER=opm_user
-DB_PASS=CHANGE_THIS_STRONG_PASSWORD
-DB_POOL_MAX=10
-DB_POOL_MIN=2
-
-# Security
-SESSION_SECRET=CHANGE_THIS_TO_RANDOM_64_CHAR_STRING
-JWT_SECRET=CHANGE_THIS_TO_ANOTHER_RANDOM_64_CHAR_STRING
-BCRYPT_ROUNDS=12
-SESSION_MAX_AGE=28800000
-MAX_LOGIN_ATTEMPTS=5
-LOCKOUT_DURATION=900000
-
-# File Upload
-UPLOAD_MAX_SIZE=10485760
-UPLOAD_ALLOWED_TYPES=pdf,docx,xlsx,jpg,jpeg,png
-UPLOAD_PATH=./public/uploads
-
-# Logging
-LOG_LEVEL=error
-LOG_PATH=./logs
-LOG_MAX_SIZE=10m
-LOG_MAX_FILES=14d
-
-# Backup
-BACKUP_PATH=./backups
-BACKUP_RETAIN_DAYS=30
-BACKUP_CRON=0 2 * * *
-
-
-// ============================================================
-// FILE: .gitignore
-// ============================================================
-# Dependencies
-node_modules/
-npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
-
-# Environment
-.env
-.env.local
-.env.*.local
-
-# Uploads & Backups
-public/uploads/*
-!public/uploads/.gitkeep
-backups/
-logs/
-
-# Build
-public/css/main.min.css
-public/js/app.min.js
-dist/
-
-# OS
-.DS_Store
-Thumbs.db
-*.swp
-*.swo
-
-# IDE
-.vscode/
-.idea/
-*.sublime-*
-
-# Testing
-coverage/
-.nyc_output/
-
-# PM2
-.pm2/
-
-
-// ============================================================
-// FILE: ecosystem.config.js
-// ============================================================
-module.exports = {
-  apps: [{
-    name: 'opm-system',
-    script: './server/index.js',
-    instances: 'max',
-    exec_mode: 'cluster',
-    watch: false,
-    max_memory_restart: '512M',
-    env_production: {
-      NODE_ENV: 'production',
-      PORT: 3000
-    },
-    env_development: {
-      NODE_ENV: 'development',
-      PORT: 3000
-    },
-    error_file: './logs/pm2-error.log',
-    out_file: './logs/pm2-out.log',
-    log_date_format: 'YYYY-MM-DD HH:mm:ss Z',
-    merge_logs: true,
-    restart_delay: 3000,
-    max_restarts: 10,
-    min_uptime: '5s'
-  }]
-};
-
-
-// ============================================================
-// FILE: server/index.js
-// ============================================================
-'use strict';
-require('dotenv').config();
-const express      = require('express');
-const helmet       = require('helmet');
-const compression  = require('compression');
-const cors         = require('cors');
-const morgan       = require('morgan');
-const path         = require('path');
-const session      = require('express-session');
-const rateLimit    = require('express-rate-limit');
-const logger       = require('./utils/logger');
-const db           = require('./db/connection');
-const authRoutes   = require('./routes/auth');
-const formRoutes   = require('./routes/forms');
-const userRoutes   = require('./routes/users');
-const reportRoutes = require('./routes/reports');
-const auditRoutes  = require('./routes/audit');
-const apiRoutes    = require('./routes/api');
-
-const app  = express();
-const PORT = process.env.APP_PORT || 3000;
-
-// ── Security Middleware ────────────────────────────────────
-app.use(helmet({
-  contentSecurityPolicy: {
-    directives: {
-      defaultSrc: ["'self'"],
-      styleSrc:   ["'self'", "'unsafe-inline'", "https://fonts.googleapis.com"],
-      fontSrc:    ["'self'", "https://fonts.gstatic.com"],
-      scriptSrc:  ["'self'", "'unsafe-inline'", "https://cdnjs.cloudflare.com"],
-      imgSrc:     ["'self'", "data:", "blob:"]
-    }
-  },
-  referrerPolicy: { policy: 'same-origin' }
-}));
-
-// ── Rate Limiting ──────────────────────────────────────────
-const loginLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: parseInt(process.env.MAX_LOGIN_ATTEMPTS) || 5,
-  message: { error: 'تم تجاوز عدد محاولات تسجيل الدخول. حاول بعد 15 دقيقة.' },
-  standardHeaders: true,
-  legacyHeaders: false
-});
-
-const globalLimiter = rateLimit({
-  windowMs: 60 * 1000,
-  max: 200,
-  message: { error: 'طلبات كثيرة جداً. حاول لاحقاً.' }
-});
-
-app.use(globalLimiter);
-
-// ── General Middleware ─────────────────────────────────────
-app.use(compression());
-app.use(cors({ origin: process.env.APP_URL, credentials: true }));
-app.use(express.json({ limit: '10mb' }));
-app.use(express.urlencoded({ extended: true, limit: '10mb' }));
-app.use(morgan('combined', {
-  stream: { write: msg => logger.http(msg.trim()) }
-}));
-
-// ── Sessions ───────────────────────────────────────────────
-app.use(session({
-  secret:            process.env.SESSION_SECRET || 'fallback-secret',
-  resave:            false,
-  saveUninitialized: false,
-  cookie: {
-    secure:   process.env.NODE_ENV === 'production',
-    httpOnly: true,
-    maxAge:   parseInt(process.env.SESSION_MAX_AGE) || 8 * 60 * 60 * 1000,
-    sameSite: 'strict'
-  }
-}));
-
-// ── Static Files ───────────────────────────────────────────
-app.use(express.static(path.join(__dirname, '../public'), {
-  maxAge: process.env.NODE_ENV === 'production' ? '7d' : 0,
-  etag: true
-}));
-
-// ── Routes ─────────────────────────────────────────────────
-app.use('/auth',    loginLimiter, authRoutes);
-app.use('/api/forms',   formRoutes);
-app.use('/api/users',   userRoutes);
-app.use('/api/reports', reportRoutes);
-app.use('/api/audit',   auditRoutes);
-app.use('/api',         apiRoutes);
-
-// ── Health Check ───────────────────────────────────────────
-app.get('/health', async (req, res) => {
-  try {
-    await db.query('SELECT 1');
-    res.json({
-      status:    'healthy',
-      timestamp: new Date().toISOString(),
-      uptime:    process.uptime(),
-      database:  'connected',
-      version:   '3.0.0'
-    });
-  } catch (err) {
-    res.status(503).json({ status: 'unhealthy', database: 'disconnected' });
-  }
-});
-
-// ── SPA Fallback ───────────────────────────────────────────
-app.get('*', (req, res) => {
-  res.sendFile(path.join(__dirname, '../public/index.html'));
-});
-
-// ── Global Error Handler ───────────────────────────────────
-app.use((err, req, res, next) => {
-  logger.error(`${err.status || 500} — ${err.message} — ${req.originalUrl} — ${req.ip}`);
-  res.status(err.status || 500).json({
-    error: process.env.NODE_ENV === 'production'
-      ? 'حدث خطأ في الخادم'
-      : err.message
-  });
-});
-
-// ── Start Server ───────────────────────────────────────────
-app.listen(PORT, '0.0.0.0', () => {
-  logger.info(`🚀 نظام الأداء المؤسسي يعمل على المنفذ ${PORT}`);
-  logger.info(`🌍 الرابط: ${process.env.APP_URL || `http://localhost:${PORT}`}`);
-  logger.info(`📦 البيئة: ${process.env.NODE_ENV || 'development'}`);
-});
-
-module.exports = app;
-
-
-// ============================================================
-// FILE: server/db/connection.js
-// ============================================================
-'use strict';
-const mysql  = require('mysql2/promise');
-const logger = require('../utils/logger');
-
-const pool = mysql.createPool({
-  host:               process.env.DB_HOST     || '127.0.0.1',
-  port:               parseInt(process.env.DB_PORT) || 3306,
-  database:           process.env.DB_NAME     || 'opm_system',
-  user:               process.env.DB_USER     || 'opm_user',
-  password:           process.env.DB_PASS     || '',
-  charset:            'utf8mb4',
-  connectionLimit:    parseInt(process.env.DB_POOL_MAX) || 10,
-  queueLimit:         0,
-  waitForConnections: true,
-  enableKeepAlive:    true,
-  keepAliveInitialDelay: 0,
-  timezone:           '+03:00'
-});
-
-pool.getConnection()
-  .then(conn => {
-    logger.info('✅ اتصال قاعدة البيانات MySQL ناجح');
-    conn.release();
-  })
-  .catch(err => {
-    logger.error('❌ فشل الاتصال بقاعدة البيانات:', err.message);
-    process.exit(1);
-  });
-
-module.exports = pool;
-
-
-// ============================================================
-// FILE: server/db/schema.sql
-// ============================================================
--- =============================================
--- نظام الأداء المؤسسي — Database Schema v3.0
--- MySQL 8.0+ | utf8mb4_unicode_ci
--- =============================================
-
-CREATE DATABASE IF NOT EXISTS opm_system
-  CHARACTER SET utf8mb4
-  COLLATE utf8mb4_unicode_ci;
-
-USE opm_system;
-
--- ── Departments ───────────────────────────────
-CREATE TABLE IF NOT EXISTS departments (
-  id         INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-  name       VARCHAR(200) NOT NULL,
-  code       VARCHAR(20)  NOT NULL UNIQUE,
-  manager    VARCHAR(200),
-  is_active  TINYINT(1) DEFAULT 1,
-  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
--- ── Users ─────────────────────────────────────
-CREATE TABLE IF NOT EXISTS users (
-  id           INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-  username     VARCHAR(80)  NOT NULL UNIQUE,
-  password     VARCHAR(255) NOT NULL COMMENT 'bcrypt hash',
-  full_name    VARCHAR(200) NOT NULL,
-  role         ENUM('superadmin','opm','manager','user','viewer') NOT NULL DEFAULT 'user',
-  department_id INT UNSIGNED,
-  email        VARCHAR(200),
-  phone        VARCHAR(30),
-  is_active    TINYINT(1) DEFAULT 1,
-  last_login   TIMESTAMP NULL,
-  created_by   INT UNSIGNED,
-  created_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-  updated_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-  FOREIGN KEY (department_id) REFERENCES departments(id) ON DELETE SET NULL
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
--- ── Forms ─────────────────────────────────────
-CREATE TABLE IF NOT EXISTS forms (
-  id              INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-  form_number     VARCHAR(30) NOT NULL UNIQUE,
-  institution     VARCHAR(200),
-  department_id   INT UNSIGNED,
-  plan_title      VARCHAR(500) NOT NULL,
-  strategic_goal  VARCHAR(500),
-  goal_number     VARCHAR(100),
-  description     TEXT,
-  fiscal_year     YEAR,
-  start_date      DATE,
-  end_date        DATE,
-  progress        TINYINT UNSIGNED DEFAULT 0,
-  exec_status     ENUM('لم يبدأ','قيد التنفيذ','مكتمل','متوقف') DEFAULT 'لم يبدأ',
-  approve_status  ENUM('مسودة','معلق','معتمد','مرفوض') DEFAULT 'مسودة',
-  opm_notes       TEXT,
-  preparer_id     INT UNSIGNED,
-  approved_by     INT UNSIGNED,
-  approved_at     TIMESTAMP NULL,
-  submitted_at    TIMESTAMP NULL,
-  is_locked       TINYINT(1) DEFAULT 0,
-  created_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-  updated_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-  FOREIGN KEY (department_id) REFERENCES departments(id) ON DELETE SET NULL,
-  FOREIGN KEY (preparer_id)   REFERENCES users(id) ON DELETE SET NULL,
-  FOREIGN KEY (approved_by)   REFERENCES users(id) ON DELETE SET NULL,
-  INDEX idx_fiscal_year   (fiscal_year),
-  INDEX idx_approve_status (approve_status),
-  INDEX idx_exec_status   (exec_status)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
--- ── Form Activities ───────────────────────────
-CREATE TABLE IF NOT EXISTS form_activities (
-  id               INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-  form_id          INT UNSIGNED NOT NULL,
-  activity_name    VARCHAR(300) NOT NULL,
-  description      TEXT,
-  goal             VARCHAR(300),
-  kpi              TEXT,
-  progress         TINYINT UNSIGNED DEFAULT 0,
-  start_date       DATE,
-  end_date         DATE,
-  responsible_dept VARCHAR(200),
-  supporting_depts VARCHAR(500),
-  cost             DECIMAL(15,2),
-  funding_source   ENUM('الميزانية الحكومية','منحة خارجية','تمويل ذاتي','أخرى'),
-  outputs          TEXT,
-  risks            TEXT,
-  obstacles        TEXT,
-  solutions        TEXT,
-  sort_order       TINYINT UNSIGNED DEFAULT 0,
-  created_at       TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-  FOREIGN KEY (form_id) REFERENCES forms(id) ON DELETE CASCADE
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
--- ── Attachments ───────────────────────────────
-CREATE TABLE IF NOT EXISTS attachments (
-  id           INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-  form_id      INT UNSIGNED NOT NULL,
-  file_name    VARCHAR(300) NOT NULL,
-  original_name VARCHAR(300),
-  file_type    VARCHAR(50),
-  file_size    INT UNSIGNED,
-  file_path    VARCHAR(500),
-  uploaded_by  INT UNSIGNED,
-  uploaded_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-  FOREIGN KEY (form_id)     REFERENCES forms(id)  ON DELETE CASCADE,
-  FOREIGN KEY (uploaded_by) REFERENCES users(id)  ON DELETE SET NULL
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
--- ── Audit Log ─────────────────────────────────
-CREATE TABLE IF NOT EXISTS audit_log (
-  id          INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-  user_id     INT UNSIGNED,
-  user_name   VARCHAR(200),
-  user_role   VARCHAR(50),
-  action      VARCHAR(100) NOT NULL,
-  action_type ENUM('create','edit','delete','login','logout','approve','reject','reset','backup','zero') NOT NULL,
-  detail      TEXT,
-  entity_type VARCHAR(50),
-  entity_id   VARCHAR(50),
-  ip_address  VARCHAR(45),
-  user_agent  VARCHAR(500),
-  created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-  INDEX idx_action_type (action_type),
-  INDEX idx_created_at  (created_at),
-  INDEX idx_user_id     (user_id)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
--- ── Backups Record ────────────────────────────
-CREATE TABLE IF NOT EXISTS backup_records (
-  id           INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-  backup_id    VARCHAR(50) NOT NULL UNIQUE,
-  backup_type  VARCHAR(100),
-  file_path    VARCHAR(500),
-  file_size    VARCHAR(30),
-  created_by   INT UNSIGNED,
-  notes        TEXT,
-  created_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-  FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
--- ── Notifications ─────────────────────────────
-CREATE TABLE IF NOT EXISTS notifications (
-  id         INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-  user_id    INT UNSIGNED NOT NULL,
-  message    TEXT NOT NULL,
-  is_read    TINYINT(1) DEFAULT 0,
-  type       VARCHAR(50),
-  entity_id  VARCHAR(50),
-  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-  FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
-
-// ============================================================
-// FILE: server/db/seed.js
-// ============================================================
-'use strict';
-require('dotenv').config({ path: '../../.env' });
-const bcrypt = require('bcryptjs');
-const db     = require('./connection');
-const logger = require('../utils/logger');
-
-async function seed() {
-  const conn = await db.getConnection();
-  try {
-    await conn.beginTransaction();
-    logger.info('🌱 بدء زرع البيانات الأولية...');
-
-    // Departments
-    await conn.query(`
-      INSERT IGNORE INTO departments (name, code, manager) VALUES
-      ('دائرة التخطيط والمتابعة', 'PLAN', 'أحمد الراشدي'),
-      ('دائرة الموارد البشرية',   'HR',   'زينب كاظم'),
-      ('دائرة تقنية المعلومات',   'IT',   'كرار علي'),
-      ('دائرة الشؤون المالية',    'FIN',  'علي حسن'),
-      ('قسم الأداء المؤسسي',      'OPM',  'سارة الجبوري')
-    `);
-
-    // Admin user
-    const adminHash = await bcrypt.hash('Admin@OPM2025!', 12);
-    await conn.query(`
-      INSERT IGNORE INTO users
-        (username, password, full_name, role, email, is_active)
-      VALUES
-        ('superadmin', ?, 'محمد العبيدي', 'superadmin', 'admin@opm.gov.iq', 1)
-    `, [adminHash]);
-
-    // Demo users
-    const roles = [
-      ['opm_user',  'opm',     'سارة الجبوري',  'opm',     'sara@opm.gov.iq',    5],
-      ['dept_mgr',  'manager', 'أحمد الراشدي',  'manager', 'ahmed@opm.gov.iq',   1],
-      ['dept_user', 'user',    'زينب كاظم',      'user',    'zainab@opm.gov.iq',  2],
-      ['viewer',    'viewer',  'علي حسن',        'viewer',  'ali@opm.gov.iq',     4]
-    ];
-
-    for (const [username, pw, name, role, email, deptId] of roles) {
-      const hash = await bcrypt.hash(`${username[0].toUpperCase()}${pw}@2025!`, 12);
-      await conn.query(`
-        INSERT IGNORE INTO users (username, password, full_name, role, email, department_id, is_active)
-        VALUES (?, ?, ?, ?, ?, ?, 1)
-      `, [username, hash, name, role, email, deptId]);
-    }
-
-    // Sample forms
-    await conn.query(`
-      INSERT IGNORE INTO forms
-        (form_number, institution, department_id, plan_title, fiscal_year,
-         progress, exec_status, approve_status, preparer_id, submitted_at)
-      VALUES
-        ('OPM-2025-001','الوزارة',1,'برنامج تطوير الكفاءات الإدارية',2025,75,'قيد التنفيذ','معتمد',3,NOW()),
-        ('OPM-2025-002','الوزارة',2,'مشروع إعادة هيكلة الموارد البشرية',2025,100,'مكتمل','معتمد',4,NOW()),
-        ('OPM-2025-003','الوزارة',3,'رقمنة الخدمات الإدارية',2025,40,'قيد التنفيذ','معلق',3,NOW()),
-        ('OPM-2025-004','الوزارة',4,'مشروع ترشيد الإنفاق',2025,0,'متوقف','مرفوض',4,NOW()),
-        ('OPM-2025-005','الوزارة',1,'خطة البنية التحتية الرقمية',2025,15,'لم يبدأ','معلق',3,NOW())
-    `);
-
-    await conn.commit();
-    logger.info('✅ اكتمل زرع البيانات الأولية');
-    process.exit(0);
-  } catch (err) {
-    await conn.rollback();
-    logger.error('❌ فشل الزرع:', err.message);
-    process.exit(1);
-  } finally {
-    conn.release();
-  }
-}
-
-seed();
-
-
-// ============================================================
-// FILE: server/middleware/auth.js
-// ============================================================
-'use strict';
-const logger = require('../utils/logger');
-
-const ROLE_LEVELS = {
-  superadmin: 5,
-  opm:        4,
-  manager:    3,
-  user:       2,
-  viewer:     1
-};
-
-// Require authenticated session
-exports.requireAuth = (req, res, next) => {
-  if (!req.session?.user) {
-    return res.status(401).json({ error: 'غير مصرح. يُرجى تسجيل الدخول.' });
-  }
-  req.user = req.session.user;
-  next();
-};
-
-// Require specific role(s)
-exports.requireRole = (...roles) => (req, res, next) => {
-  if (!req.session?.user) {
-    return res.status(401).json({ error: 'غير مصرح.' });
-  }
-  if (!roles.includes(req.session.user.role)) {
-    logger.warn(`Unauthorized: ${req.session.user.username} tried ${req.originalUrl}`);
-    return res.status(403).json({ error: 'ليس لديك صلاحية لهذا الإجراء.' });
-  }
-  req.user = req.session.user;
-  next();
-};
-
-// Require minimum role level
-exports.requireLevel = (minRole) => (req, res, next) => {
-  if (!req.session?.user) {
-    return res.status(401).json({ error: 'غير مصرح.' });
-  }
-  const userLevel = ROLE_LEVELS[req.session.user.role] || 0;
-  const reqLevel  = ROLE_LEVELS[minRole] || 99;
-  if (userLevel < reqLevel) {
-    return res.status(403).json({ error: 'صلاحية غير كافية.' });
-  }
-  req.user = req.session.user;
-  next();
-};
-
-// Sanitize inputs against XSS
-exports.sanitize = (req, res, next) => {
-  const xss = require('xss');
-  const sanitizeObj = (obj) => {
-    if (typeof obj === 'string') return xss(obj);
-    if (typeof obj === 'object' && obj !== null) {
-      for (const key of Object.keys(obj)) obj[key] = sanitizeObj(obj[key]);
-    }
-    return obj;
-  };
-  req.body   = sanitizeObj(req.body);
-  req.query  = sanitizeObj(req.query);
-  req.params = sanitizeObj(req.params);
-  next();
-};
-
-
-// ============================================================
-// FILE: server/routes/auth.js
-// ============================================================
-'use strict';
-const express  = require('express');
-const bcrypt   = require('bcryptjs');
-const { body, validationResult } = require('express-validator');
-const db       = require('../db/connection');
-const logger   = require('../utils/logger');
-const { logAudit } = require('../utils/audit');
-const { requireAuth } = require('../middleware/auth');
-
-const router = express.Router();
-
-// POST /auth/login
-router.post('/login', [
-  body('username').trim().notEmpty().isLength({ max: 80 }).escape(),
-  body('password').notEmpty().isLength({ max: 200 })
-], async (req, res) => {
-  const errors = validationResult(req);
-  if (!errors.isEmpty()) {
-    return res.status(400).json({ error: 'بيانات غير صالحة.' });
-  }
-
-  const { username, password } = req.body;
-  const ip = req.ip || req.connection.remoteAddress;
-
-  try {
-    const [rows] = await db.query(
-      `SELECT u.*, d.name AS dept_name
-       FROM users u
-       LEFT JOIN departments d ON u.department_id = d.id
-       WHERE u.username = ? AND u.is_active = 1
-       LIMIT 1`,
-      [username]
-    );
-
-    if (!rows.length) {
-      await logAudit({ userName: username, action: 'محاولة دخول فاشلة', actionType: 'login', detail: `اسم مستخدم غير موجود: ${username}`, ip });
-      return res.status(401).json({ error: 'اسم المستخدم أو كلمة المرور غير صحيحة.' });
-    }
-
-    const user = rows[0];
-    const match = await bcrypt.compare(password, user.password);
-
-    if (!match) {
-      await logAudit({ userId: user.id, userName: username, action: 'محاولة دخول فاشلة', actionType: 'login', detail: 'كلمة مرور خاطئة', ip });
-      return res.status(401).json({ error: 'اسم المستخدم أو كلمة المرور غير صحيحة.' });
-    }
-
-    // Update last login
-    await db.query('UPDATE users SET last_login = NOW() WHERE id = ?', [user.id]);
-
-    // Set session (never store password)
-    req.session.user = {
-      id:       user.id,
-      username: user.username,
-      fullname: user.full_name,
-      role:     user.role,
-      dept:     user.dept_name || '',
-      email:    user.email || ''
-    };
-
-    await logAudit({ userId: user.id, userName: user.full_name, userRole: user.role, action: 'تسجيل دخول ناجح', actionType: 'login', detail: `دخل من IP: ${ip}`, ip });
-
-    res.json({ success: true, user: req.session.user });
-
-  } catch (err) {
-    logger.error('Login error:', err.message);
-    res.status(500).json({ error: 'خطأ في الخادم. حاول لاحقاً.' });
-  }
-});
-
-// POST /auth/logout
-router.post('/logout', requireAuth, async (req, res) => {
-  const { id, fullname, role } = req.user;
-  await logAudit({ userId: id, userName: fullname, userRole: role, action: 'تسجيل خروج', actionType: 'logout', detail: 'خروج آمن من النظام', ip: req.ip });
-  req.session.destroy(() => {
-    res.clearCookie('connect.sid');
-    res.json({ success: true });
-  });
-});
-
-// GET /auth/me
-router.get('/me', requireAuth, (req, res) => {
-  res.json({ user: req.user });
-});
-
-// POST /auth/change-password
-router.post('/change-password', requireAuth, [
-  body('currentPassword').notEmpty(),
-  body('newPassword').isLength({ min: 8 }).matches(/^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)/)
-    .withMessage('كلمة المرور يجب أن تحتوي على حرف كبير وصغير ورقم')
-], async (req, res) => {
-  const errors = validationResult(req);
-  if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
-
-  const { currentPassword, newPassword } = req.body;
-  try {
-    const [[user]] = await db.query('SELECT password FROM users WHERE id = ?', [req.user.id]);
-    const match = await bcrypt.compare(currentPassword, user.password);
-    if (!match) return res.status(400).json({ error: 'كلمة المرور الحالية غير صحيحة.' });
-
-    const hash = await bcrypt.hash(newPassword, parseInt(process.env.BCRYPT_ROUNDS) || 12);
-    await db.query('UPDATE users SET password = ? WHERE id = ?', [hash, req.user.id]);
-
-    await logAudit({ userId: req.user.id, userName: req.user.fullname, userRole: req.user.role, action: 'تغيير كلمة المرور', actionType: 'edit', detail: 'المستخدم غيّر كلمة مروره', ip: req.ip });
-    res.json({ success: true, message: 'تم تغيير كلمة المرور بنجاح.' });
-  } catch (err) {
-    logger.error('Change password error:', err.message);
-    res.status(500).json({ error: 'خطأ في الخادم.' });
-  }
-});
-
-module.exports = router;
-
-
-// ============================================================
-// FILE: server/routes/forms.js
-// ============================================================
-'use strict';
-const express = require('express');
-const { body, param, validationResult } = require('express-validator');
-const db      = require('../db/connection');
-const { requireAuth, requireLevel, requireRole, sanitize } = require('../middleware/auth');
-const { logAudit } = require('../utils/audit');
-const { generateFormNumber } = require('../utils/helpers');
-const logger  = require('../utils/logger');
-
-const router = express.Router();
-router.use(requireAuth, sanitize);
-
-// GET /api/forms — list with filters
-router.get('/', async (req, res) => {
-  const { dept, exec_status, approve_status, year, search, page = 1, limit = 20 } = req.query;
-  const offset = (page - 1) * limit;
-
-  let where = ['1=1'];
-  const params = [];
-
-  // Non-admins see only their department
-  if (!['superadmin','opm'].includes(req.user.role)) {
-    where.push('u.department_id = (SELECT department_id FROM users WHERE id = ?)');
-    params.push(req.user.id);
-  }
-
-  if (dept)           { where.push('d.name = ?');                params.push(dept); }
-  if (exec_status)    { where.push('f.exec_status = ?');         params.push(exec_status); }
-  if (approve_status) { where.push('f.approve_status = ?');      params.push(approve_status); }
-  if (year)           { where.push('f.fiscal_year = ?');         params.push(year); }
-  if (search) {
-    where.push('(f.plan_title LIKE ? OR f.form_number LIKE ?)');
-    params.push(`%${search}%`, `%${search}%`);
-  }
-
-  try {
-    const [forms] = await db.query(`
-      SELECT f.*, d.name AS dept_name, u.full_name AS preparer_name
-      FROM forms f
-      LEFT JOIN departments d ON f.department_id = d.id
-      LEFT JOIN users u ON f.preparer_id = u.id
-      WHERE ${where.join(' AND ')}
-      ORDER BY f.updated_at DESC
-      LIMIT ? OFFSET ?
-    `, [...params, parseInt(limit), offset]);
-
-    const [[{ total }]] = await db.query(`
-      SELECT COUNT(*) AS total FROM forms f
-      LEFT JOIN users u ON f.preparer_id = u.id
-      WHERE ${where.join(' AND ')}
-    `, params);
-
-    res.json({ forms, total, page: parseInt(page), pages: Math.ceil(total / limit) });
-  } catch (err) {
-    logger.error('Get forms error:', err.message);
-    res.status(500).json({ error: 'خطأ في جلب الاستمارات.' });
-  }
-});
-
-// GET /api/forms/:id
-router.get('/:id', [param('id').isInt()], async (req, res) => {
-  const [[form]] = await db.query(`
-    SELECT f.*, d.name AS dept_name, u.full_name AS preparer_name
-    FROM forms f
-    LEFT JOIN departments d ON f.department_id = d.id
-    LEFT JOIN users u ON f.preparer_id = u.id
-    WHERE f.id = ?
-  `, [req.params.id]);
-
-  if (!form) return res.status(404).json({ error: 'الاستمارة غير موجودة.' });
-
-  const [activities]  = await db.query('SELECT * FROM form_activities WHERE form_id = ? ORDER BY sort_order', [form.id]);
-  const [attachments] = await db.query('SELECT id, file_name, original_name, file_type, file_size, uploaded_at FROM attachments WHERE form_id = ?', [form.id]);
-
-  res.json({ form, activities, attachments });
-});
-
-// POST /api/forms — create
-router.post('/', requireLevel('user'), [
-  body('plan_title').trim().notEmpty().isLength({ max: 500 }),
-  body('department_id').isInt(),
-  body('fiscal_year').isInt({ min: 2020, max: 2099 }),
-  body('progress').isInt({ min: 0, max: 100 })
-], async (req, res) => {
-  const errors = validationResult(req);
-  if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
-
-  const conn = await db.getConnection();
-  try {
-    await conn.beginTransaction();
-    const formNum = await generateFormNumber(conn, req.body.fiscal_year);
-
-    const [result] = await conn.query(`
-      INSERT INTO forms
-        (form_number, institution, department_id, plan_title, strategic_goal, goal_number,
-         description, fiscal_year, start_date, end_date, progress, exec_status,
-         approve_status, preparer_id, submitted_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,'قيد التنفيذ','معلق',?,NOW())
-    `, [
-      formNum, req.body.institution, req.body.department_id, req.body.plan_title,
-      req.body.strategic_goal, req.body.goal_number, req.body.description,
-      req.body.fiscal_year, req.body.start_date, req.body.end_date,
-      req.body.progress, req.user.id
-    ]);
-
-    const formId = result.insertId;
-
-    // Insert activities
-    if (Array.isArray(req.body.activities)) {
-      for (let i = 0; i < req.body.activities.length; i++) {
-        const a = req.body.activities[i];
-        await conn.query(`
-          INSERT INTO form_activities
-            (form_id, activity_name, description, goal, kpi, progress,
-             start_date, end_date, responsible_dept, supporting_depts,
-             cost, funding_source, outputs, risks, obstacles, solutions, sort_order)
-          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-        `, [formId, a.activity_name, a.description, a.goal, a.kpi,
-            a.progress || 0, a.start_date, a.end_date, a.responsible_dept,
-            a.supporting_depts, a.cost, a.funding_source, a.outputs,
-            a.risks, a.obstacles, a.solutions, i]);
-      }
-    }
-
-    await conn.commit();
-    await logAudit({ userId: req.user.id, userName: req.user.fullname, userRole: req.user.role, action: 'إنشاء استمارة', actionType: 'create', detail: `أنشأ الاستمارة ${formNum}`, entityType: 'form', entityId: String(formId), ip: req.ip });
-
-    res.status(201).json({ success: true, formId, formNumber: formNum });
-  } catch (err) {
-    await conn.rollback();
-    logger.error('Create form error:', err.message);
-    res.status(500).json({ error: 'خطأ في حفظ الاستمارة.' });
-  } finally {
-    conn.release();
-  }
-});
-
-// PUT /api/forms/:id/approve — OPM/superadmin only
-router.put('/:id/approve', requireLevel('opm'), async (req, res) => {
-  const { approve, notes } = req.body;
-  const status = approve ? 'معتمد' : 'مرفوض';
-
-  await db.query(`
-    UPDATE forms SET approve_status = ?, opm_notes = ?, approved_by = ?, approved_at = NOW()
-    WHERE id = ?
-  `, [status, notes || null, req.user.id, req.params.id]);
-
-  await logAudit({ userId: req.user.id, userName: req.user.fullname, userRole: req.user.role, action: approve ? 'اعتماد استمارة' : 'رفض استمارة', actionType: approve ? 'approve' : 'reject', detail: `${status} الاستمارة #${req.params.id}${notes ? ' | ' + notes : ''}`, entityType: 'form', entityId: req.params.id, ip: req.ip });
-
-  res.json({ success: true, status });
-});
-
-// DELETE /api/forms/:id — superadmin only
-router.delete('/:id', requireRole('superadmin'), async (req, res) => {
-  const [[form]] = await db.query('SELECT form_number FROM forms WHERE id = ?', [req.params.id]);
-  if (!form) return res.status(404).json({ error: 'الاستمارة غير موجودة.' });
-
-  await db.query('DELETE FROM forms WHERE id = ?', [req.params.id]);
-  await logAudit({ userId: req.user.id, userName: req.user.fullname, userRole: req.user.role, action: 'حذف استمارة', actionType: 'delete', detail: `حذف الاستمارة ${form.form_number}`, entityType: 'form', entityId: req.params.id, ip: req.ip });
-
-  res.json({ success: true });
-});
-
-module.exports = router;
-
-
-// ============================================================
-// FILE: server/routes/users.js
-// ============================================================
-'use strict';
-const express = require('express');
-const bcrypt  = require('bcryptjs');
-const { body, validationResult } = require('express-validator');
-const db      = require('../db/connection');
-const { requireAuth, requireRole, sanitize } = require('../middleware/auth');
-const { logAudit } = require('../utils/audit');
-
-const router = express.Router();
-router.use(requireAuth, requireRole('superadmin'), sanitize);
-
-// GET /api/users
-router.get('/', async (req, res) => {
-  const [users] = await db.query(`
-    SELECT u.id, u.username, u.full_name, u.role, u.email, u.phone,
-           u.is_active, u.last_login, u.created_at, d.name AS dept_name
-    FROM users u
-    LEFT JOIN departments d ON u.department_id = d.id
-    ORDER BY u.created_at DESC
-  `);
-  res.json({ users });
-});
-
-// POST /api/users
-router.post('/', [
-  body('username').trim().isLength({ min: 3, max: 80 }).matches(/^[a-zA-Z0-9_.]+$/),
-  body('password').isLength({ min: 8 }).matches(/^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)/),
-  body('full_name').trim().notEmpty().isLength({ max: 200 }),
-  body('role').isIn(['superadmin','opm','manager','user','viewer']),
-  body('email').optional().isEmail()
-], async (req, res) => {
-  const errors = validationResult(req);
-  if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
-
-  const { username, password, full_name, role, email, phone, department_id } = req.body;
-  const hash = await bcrypt.hash(password, parseInt(process.env.BCRYPT_ROUNDS) || 12);
-
-  const [result] = await db.query(`
-    INSERT INTO users (username, password, full_name, role, email, phone, department_id, created_by)
-    VALUES (?,?,?,?,?,?,?,?)
-  `, [username, hash, full_name, role, email, phone, department_id || null, req.user.id]);
-
-  await logAudit({ userId: req.user.id, userName: req.user.fullname, userRole: req.user.role, action: 'إضافة مستخدم', actionType: 'create', detail: `أضاف المستخدم: ${username} (${role})`, entityType: 'user', entityId: String(result.insertId), ip: req.ip });
-  res.status(201).json({ success: true, userId: result.insertId });
-});
-
-// PUT /api/users/:id
-router.put('/:id', async (req, res) => {
-  const { full_name, role, email, phone, department_id, is_active, new_password } = req.body;
-  const updates = {};
-
-  if (full_name)    updates.full_name     = full_name;
-  if (role)         updates.role          = role;
-  if (email)        updates.email         = email;
-  if (phone)        updates.phone         = phone;
-  if (department_id !== undefined) updates.department_id = department_id;
-  if (is_active     !== undefined) updates.is_active     = is_active;
-
-  if (new_password) {
-    if (new_password.length < 8) return res.status(400).json({ error: 'كلمة المرور قصيرة.' });
-    updates.password = await bcrypt.hash(new_password, parseInt(process.env.BCRYPT_ROUNDS) || 12);
-  }
-
-  const sets   = Object.keys(updates).map(k => `${k} = ?`).join(', ');
-  const values = [...Object.values(updates), req.params.id];
-  await db.query(`UPDATE users SET ${sets} WHERE id = ?`, values);
-
-  await logAudit({ userId: req.user.id, userName: req.user.fullname, userRole: req.user.role, action: 'تعديل مستخدم', actionType: 'edit', detail: `عدّل بيانات المستخدم #${req.params.id}${new_password ? ' + تغيير كلمة المرور' : ''}`, entityType: 'user', entityId: req.params.id, ip: req.ip });
-  res.json({ success: true });
-});
-
-// DELETE /api/users/:id
-router.delete('/:id', async (req, res) => {
-  if (parseInt(req.params.id) === req.user.id) return res.status(400).json({ error: 'لا يمكنك حذف حسابك الحالي.' });
-  const [[user]] = await db.query('SELECT username FROM users WHERE id = ?', [req.params.id]);
-  if (!user) return res.status(404).json({ error: 'المستخدم غير موجود.' });
-
-  await db.query('DELETE FROM users WHERE id = ?', [req.params.id]);
-  await logAudit({ userId: req.user.id, userName: req.user.fullname, userRole: req.user.role, action: 'حذف مستخدم', actionType: 'delete', detail: `حذف المستخدم: ${user.username}`, entityType: 'user', entityId: req.params.id, ip: req.ip });
-  res.json({ success: true });
-});
-
-module.exports = router;
-
-
-// ============================================================
-// FILE: server/routes/reports.js
-// ============================================================
-'use strict';
-const express = require('express');
-const db      = require('../db/connection');
-const { requireAuth, requireLevel } = require('../middleware/auth');
-const { logAudit } = require('../utils/audit');
-
-const router = express.Router();
-router.use(requireAuth);
-
-// GET /api/reports/summary
-router.get('/summary', requireLevel('opm'), async (req, res) => {
-  const { year = 2025 } = req.query;
-  const [[stats]] = await db.query(`
-    SELECT
-      COUNT(*)                                         AS total,
-      SUM(exec_status  = 'مكتمل')                     AS completed,
-      SUM(exec_status  = 'قيد التنفيذ')               AS in_progress,
-      SUM(exec_status  = 'متوقف')                     AS halted,
-      SUM(approve_status = 'معتمد')                   AS approved,
-      SUM(approve_status = 'معلق')                    AS pending,
-      ROUND(AVG(progress), 1)                         AS avg_progress
-    FROM forms WHERE fiscal_year = ?
-  `, [year]);
-
-  const [byDept] = await db.query(`
-    SELECT d.name AS dept, COUNT(f.id) AS count, ROUND(AVG(f.progress),1) AS avg_progress
-    FROM forms f
-    LEFT JOIN departments d ON f.department_id = d.id
-    WHERE f.fiscal_year = ?
-    GROUP BY d.id ORDER BY avg_progress DESC
-  `, [year]);
-
-  res.json({ stats, byDept, year });
-});
-
-// POST /api/reports/zero — superadmin only
-router.post('/zero', requireLevel('superadmin'), async (req, res) => {
-  const { type, department_id, year, archive } = req.body;
-
-  try {
-    let detail = '';
-    if (type === 'progress') {
-      await db.query('UPDATE forms SET progress = 0');
-      detail = 'تصفير نسب الإنجاز لجميع الاستمارات';
-    } else if (type === 'dept' && department_id) {
-      await db.query('UPDATE forms SET progress = 0 WHERE department_id = ?', [department_id]);
-      detail = `تصفير نسب إنجاز الدائرة #${department_id}`;
-    } else if (type === 'year' && year) {
-      await db.query('UPDATE forms SET progress = 0 WHERE fiscal_year = ?', [year]);
-      detail = `تصفير بيانات سنة ${year}`;
-    } else if (type === 'all') {
-      await db.query("UPDATE forms SET progress = 0, exec_status = 'لم يبدأ', approve_status = 'مسودة'");
-      detail = 'تصفير شامل لجميع البيانات';
-    } else {
-      return res.status(400).json({ error: 'نوع تصفير غير صحيح.' });
-    }
-
-    await logAudit({ userId: req.user.id, userName: req.user.fullname, userRole: req.user.role, action: 'تصفير بيانات', actionType: 'zero', detail, ip: req.ip });
-    res.json({ success: true, detail });
-  } catch (err) {
-    res.status(500).json({ error: 'خطأ في التصفير.' });
-  }
-});
-
-module.exports = router;
-
-
-// ============================================================
-// FILE: server/routes/audit.js
-// ============================================================
-'use strict';
-const express = require('express');
-const db      = require('../db/connection');
-const { requireAuth, requireLevel } = require('../middleware/auth');
-
-const router = express.Router();
-router.use(requireAuth, requireLevel('opm'));
-
-// GET /api/audit
-router.get('/', async (req, res) => {
-  const { action_type, search, page = 1, limit = 50 } = req.query;
-  const offset = (page - 1) * limit;
-  let where = ['1=1'];
-  const params = [];
-
-  if (action_type) { where.push('action_type = ?'); params.push(action_type); }
-  if (search)      { where.push('(user_name LIKE ? OR detail LIKE ?)'); params.push(`%${search}%`, `%${search}%`); }
-
-  const [logs] = await db.query(`
-    SELECT * FROM audit_log
-    WHERE ${where.join(' AND ')}
-    ORDER BY created_at DESC
-    LIMIT ? OFFSET ?
-  `, [...params, parseInt(limit), offset]);
-
-  const [[{ total }]] = await db.query(`SELECT COUNT(*) AS total FROM audit_log WHERE ${where.join(' AND ')}`, params);
-  res.json({ logs, total });
-});
-
-module.exports = router;
-
-
-// ============================================================
-// FILE: server/utils/logger.js
-// ============================================================
-'use strict';
-const { createLogger, format, transports } = require('winston');
-const path = require('path');
-const fs   = require('fs');
-
-const logDir = process.env.LOG_PATH || './logs';
-if (!fs.existsSync(logDir)) fs.mkdirSync(logDir, { recursive: true });
-
-const logger = createLogger({
-  level: process.env.LOG_LEVEL || 'info',
-  format: format.combine(
-    format.timestamp({ format: 'YYYY-MM-DD HH:mm:ss' }),
-    format.errors({ stack: true }),
-    format.printf(({ timestamp, level, message, stack }) =>
-      stack ? `${timestamp} [${level.toUpperCase()}] ${message}\n${stack}`
-            : `${timestamp} [${level.toUpperCase()}] ${message}`)
-  ),
-  transports: [
-    new transports.File({ filename: path.join(logDir, 'error.log'),    level: 'error', maxsize: 10485760, maxFiles: 5 }),
-    new transports.File({ filename: path.join(logDir, 'combined.log'), maxsize: 10485760, maxFiles: 14 }),
-  ]
-});
-
-if (process.env.NODE_ENV !== 'production') {
-  logger.add(new transports.Console({
-    format: format.combine(format.colorize(), format.simple())
-  }));
-}
-
-module.exports = logger;
-
-
-// ============================================================
-// FILE: server/utils/audit.js
-// ============================================================
-'use strict';
-const db     = require('../db/connection');
-const logger = require('./logger');
-
-exports.logAudit = async ({ userId, userName, userRole, action, actionType, detail, entityType, entityId, ip }) => {
-  try {
-    await db.query(`
-      INSERT INTO audit_log
-        (user_id, user_name, user_role, action, action_type, detail, entity_type, entity_id, ip_address)
-      VALUES (?,?,?,?,?,?,?,?,?)
-    `, [userId || null, userName || '—', userRole || '—', action, actionType, detail || '', entityType || null, entityId || null, ip || null]);
-  } catch (err) {
-    logger.error('Audit log error:', err.message);
-  }
-};
-
-
-// ============================================================
-// FILE: server/utils/helpers.js
-// ============================================================
-'use strict';
-
-exports.generateFormNumber = async (conn, year) => {
-  const [[{ count }]] = await conn.query(
-    'SELECT COUNT(*) AS count FROM forms WHERE fiscal_year = ?', [year]
-  );
-  const seq = String(count + 1).padStart(3, '0');
-  return `OPM-${year}-${seq}`;
-};
-
-exports.paginate = (page = 1, limit = 20) => ({
-  limit: Math.min(parseInt(limit), 100),
-  offset: (Math.max(parseInt(page), 1) - 1) * Math.min(parseInt(limit), 100)
-});
-
-exports.sanitizeFilename = (name) =>
-  name.replace(/[^a-zA-Z0-9._-]/g, '_').substring(0, 200);
-
-
-// ============================================================
-// FILE: server/routes/api.js
-// ============================================================
-'use strict';
-const express = require('express');
-const db      = require('../db/connection');
-const { requireAuth } = require('../middleware/auth');
-
-const router = express.Router();
-router.use(requireAuth);
-
-// GET /api/departments
-router.get('/departments', async (req, res) => {
-  const [depts] = await db.query('SELECT * FROM departments WHERE is_active = 1 ORDER BY name');
-  res.json({ departments: depts });
-});
-
-// GET /api/notifications
-router.get('/notifications', async (req, res) => {
-  const [notifs] = await db.query(
-    'SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 20',
-    [req.user.id]
-  );
-  res.json({ notifications: notifs });
-});
-
-// PUT /api/notifications/:id/read
-router.put('/notifications/:id/read', async (req, res) => {
-  await db.query('UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?', [req.params.id, req.user.id]);
-  res.json({ success: true });
-});
-
-module.exports = router;
-
-
-// ============================================================
-// FILE: public/index.html
-// ============================================================
 <!DOCTYPE html>
 <html lang="ar" dir="rtl">
 <head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="description" content="نظام إدارة الأداء المؤسسي">
-  <meta name="theme-color" content="#0d2137">
-  <title>نظام إدارة الأداء المؤسسي</title>
-  <link rel="icon" href="/assets/favicon.ico" type="image/x-icon">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@300;400;600;700;900&family=Fira+Code&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/css/main.css">
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>نظام إدارة الأداء المؤسسي v3</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.0/chart.umd.min.js"></script>
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Cairo:wght@300;400;600;700;900&display=swap');
+*{box-sizing:border-box;margin:0;padding:0}
+:root{
+  --navy:#0d2137;--blue:#1a4a7a;--blue2:#2563a8;--blue3:#3a80cc;
+  --accent:#c8a84b;--accent2:#e6c96e;--light:#eef4fb;--border:#b8d0e8;
+  --red:#c0392b;--green:#1a7a4a;--orange:#d4700a;--purple:#6c3483;
+  --gray:#6b7a8d;--white:#fff;--bg:#f4f7fb;
+  --card-bg:#fff;--text:#0d2137;--input-bg:#fff;--sidebar-bg:#fff;
+  --topbar-bg:#0d2137;
+}
+[data-theme="dark"]{
+  --bg:#0f1923;--card-bg:#1a2a3a;--text:#e8f0fa;--input-bg:#1e3048;
+  --sidebar-bg:#12202e;--border:#2a4060;--light:#1a2a3a;--gray:#8ba0b8;
+}
+body{font-family:'Cairo',sans-serif;background:var(--bg);color:var(--text);min-height:100vh;transition:background 0.3s,color 0.3s}
+
+/* ===== UTILS ===== */
+.hidden{display:none!important}
+.flex{display:flex}.gap8{gap:8px}.gap12{gap:12px}.gap16{gap:16px}
+.mb8{margin-bottom:8px}.mb12{margin-bottom:12px}.mb16{margin-bottom:16px}.mb20{margin-bottom:20px}
+.bold{font-weight:700}.sm{font-size:12px}.xs{font-size:11px}.muted{color:var(--gray)}
+.w100{width:100%}.text-center{text-align:center}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.grid3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px}
+.grid4{display:grid;grid-template-columns:repeat(4,1fr);gap:14px}
+
+/* ===== LOGIN ===== */
+#login-page{display:flex;min-height:100vh}
+.login-left{width:40%;background:var(--navy);display:flex;flex-direction:column;align-items:center;justify-content:center;padding:48px 36px;position:relative;overflow:hidden}
+.login-left::before{content:'';position:absolute;top:-100px;right:-100px;width:300px;height:300px;border-radius:50%;border:2px solid rgba(200,168,75,0.1)}
+.login-left::after{content:'';position:absolute;bottom:-80px;left:-80px;width:250px;height:250px;border-radius:50%;border:2px solid rgba(200,168,75,0.15)}
+.ll-logo{width:90px;height:90px;border-radius:50%;background:rgba(200,168,75,0.12);border:2px solid var(--accent);display:flex;align-items:center;justify-content:center;font-size:32px;font-weight:900;color:var(--accent);margin-bottom:22px;z-index:1;position:relative}
+.ll-brand{color:#fff;text-align:center;z-index:1;position:relative}
+.ll-brand h1{font-size:20px;font-weight:700;margin-bottom:8px;line-height:1.5}
+.ll-brand p{font-size:12px;color:rgba(255,255,255,0.55);line-height:1.8}
+.ll-div{width:60px;height:2px;background:var(--accent);margin:18px auto;z-index:1;position:relative}
+.ll-stats{display:flex;gap:22px;margin-top:24px;z-index:1;position:relative}
+.lls .num{font-size:24px;font-weight:900;color:var(--accent2);text-align:center}
+.lls .lbl{font-size:10px;color:rgba(255,255,255,0.5);margin-top:2px;text-align:center}
+.ll-security{margin-top:28px;z-index:1;position:relative;background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.1);border-radius:8px;padding:10px 14px;font-size:10px;color:rgba(255,255,255,0.45);text-align:center;line-height:1.8}
+.login-right{flex:1;background:var(--card-bg);display:flex;align-items:center;justify-content:center;padding:40px}
+.login-box{width:100%;max-width:420px}
+.login-box h2{font-size:22px;font-weight:700;color:var(--text);margin-bottom:4px}
+.login-box .sub{font-size:12px;color:var(--gray);margin-bottom:26px}
+.fld{margin-bottom:16px;position:relative}
+.fld label{display:block;font-size:12px;font-weight:700;color:var(--text);margin-bottom:5px}
+.fld .req{color:var(--red)}
+.inp{width:100%;padding:11px 14px;border:1.5px solid var(--border);border-radius:8px;font-family:'Cairo',sans-serif;font-size:13px;color:var(--text);background:var(--input-bg);direction:rtl;outline:none;transition:border-color 0.2s,box-shadow 0.2s}
+.inp:focus{border-color:var(--blue2);box-shadow:0 0 0 3px rgba(37,99,168,0.12)}
+.inp::placeholder{color:var(--gray)}
+.pw-wrap{position:relative}
+.pw-wrap .inp{padding-left:40px}
+.pw-eye{position:absolute;left:12px;top:50%;transform:translateY(-50%);background:none;border:none;cursor:pointer;color:var(--gray);font-size:16px}
+.login-opts{display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;font-size:12px}
+.chk-label{display:flex;align-items:center;gap:6px;cursor:pointer;color:var(--gray)}
+.chk-label input{accent-color:var(--blue2)}
+.fgt-link{color:var(--blue2);text-decoration:none;font-weight:600}
+.fgt-link:hover{text-decoration:underline}
+.login-btn{width:100%;padding:13px;background:var(--blue2);color:#fff;border:none;border-radius:8px;font-family:'Cairo',sans-serif;font-size:15px;font-weight:700;cursor:pointer;transition:all 0.2s;letter-spacing:0.5px}
+.login-btn:hover{background:var(--navy)}
+.login-btn:disabled{opacity:0.6;cursor:not-allowed}
+.err-bar{display:none;background:#fdf3f3;border:1px solid #f7c1c1;border-radius:6px;padding:8px 12px;font-size:12px;color:var(--red);margin-bottom:12px;border-right:4px solid var(--red)}
+.attempts-bar{background:#fff9e8;border:1px solid #e6c96e;border-radius:6px;padding:6px 12px;font-size:11px;color:#7a5a00;margin-top:8px;display:none}
+.demo-wrap{margin-top:18px;background:var(--light);border-radius:8px;padding:12px;font-size:12px;border:1px solid var(--border)}
+.demo-wrap h4{font-size:11px;font-weight:700;color:var(--text);margin-bottom:8px}
+.demo-row{display:flex;align-items:center;gap:8px;margin-bottom:5px;padding:5px 8px;background:var(--card-bg);border-radius:5px;border:1px solid var(--border);cursor:pointer;transition:border-color 0.2s}
+.demo-row:hover{border-color:var(--blue2)}
+.rc{padding:2px 8px;border-radius:10px;font-size:10px;font-weight:700}
+.rc-s{background:#0d2137;color:#e6c96e}.rc-o{background:#1a4a7a;color:#fff}
+.rc-m{background:#1a7a4a;color:#fff}.rc-u{background:#e8f0f9;color:#1a4a7a}.rc-v{background:#f1efe8;color:#6b7a8d}
+
+/* ===== TOPBAR ===== */
+.topbar{background:var(--topbar-bg);color:#fff;padding:0 20px;display:flex;align-items:center;justify-content:space-between;height:56px;border-bottom:3px solid var(--accent);position:sticky;top:0;z-index:200}
+.tb-brand{display:flex;align-items:center;gap:10px}
+.tb-logo{width:32px;height:32px;border-radius:50%;background:rgba(200,168,75,0.2);border:1.5px solid var(--accent);display:flex;align-items:center;justify-content:center;font-weight:900;font-size:12px;color:var(--accent)}
+.tb-title{font-size:13px;font-weight:700;line-height:1.2}
+.tb-sub{font-size:9px;opacity:0.5}
+.tb-right{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.user-chip{display:flex;align-items:center;gap:7px;background:rgba(255,255,255,0.08);padding:4px 10px;border-radius:18px;font-size:11px;cursor:default}
+.ua{width:24px;height:24px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:9px;font-weight:700;flex-shrink:0}
+.tb-btn{background:rgba(255,255,255,0.1);border:1px solid rgba(255,255,255,0.18);color:#fff;padding:4px 10px;border-radius:6px;font-family:'Cairo',sans-serif;font-size:11px;cursor:pointer;transition:background 0.2s}
+.tb-btn:hover{background:rgba(255,255,255,0.2)}
+.notif-wrap{position:relative;display:inline-block}
+.notif-badge{position:absolute;top:-4px;right:-4px;width:16px;height:16px;background:var(--red);border-radius:50%;border:1.5px solid var(--topbar-bg);display:flex;align-items:center;justify-content:center;font-size:8px;font-weight:700;color:#fff}
+.dark-toggle{background:rgba(255,255,255,0.1);border:1px solid rgba(255,255,255,0.2);color:#fff;padding:4px 8px;border-radius:6px;cursor:pointer;font-size:14px;display:flex;align-items:center}
+
+/* ===== LAYOUT ===== */
+.app-layout{display:flex;min-height:calc(100vh - 56px)}
+.sidebar{width:220px;background:var(--sidebar-bg);border-left:1px solid var(--border);padding:14px 0;flex-shrink:0;position:sticky;top:56px;height:calc(100vh - 56px);overflow-y:auto;transition:background 0.3s}
+.main{flex:1;padding:22px 26px;overflow-x:hidden;max-width:100%}
+.sb-sec{padding:0 10px;margin-bottom:4px}
+.sb-lbl{font-size:9px;font-weight:700;color:var(--gray);letter-spacing:1px;padding:0 8px;margin-bottom:4px;text-transform:uppercase}
+.nav-item{display:flex;align-items:center;gap:8px;padding:7px 8px;border-radius:7px;font-size:12px;font-weight:500;color:var(--text);cursor:pointer;transition:all 0.15s;margin-bottom:2px;border:1px solid transparent;user-select:none}
+.nav-item:hover{background:var(--light);border-color:var(--border)}
+.nav-item.active{background:var(--blue2);color:#fff}
+.nav-item .ico{font-size:14px;flex-shrink:0;width:18px;text-align:center}
+.nb{margin-right:auto;background:var(--accent);color:var(--navy);font-size:9px;font-weight:700;padding:1px 6px;border-radius:10px;min-width:16px;text-align:center}
+.nav-item.active .nb{background:rgba(255,255,255,0.25);color:#fff}
+.sb-sep{height:1px;background:var(--border);margin:6px 10px}
+
+/* ===== PAGE HEADER ===== */
+.ph{display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:18px;flex-wrap:wrap;gap:10px}
+.ph-title{font-size:18px;font-weight:700;color:var(--text);margin-bottom:2px}
+.ph-sub{font-size:11px;color:var(--gray)}
+.breadcrumb{font-size:11px;color:var(--gray);margin-bottom:16px}
+.breadcrumb span{color:var(--blue2)}
+
+/* ===== BUTTONS ===== */
+.btn{display:inline-flex;align-items:center;gap:5px;padding:8px 16px;border-radius:7px;font-family:'Cairo',sans-serif;font-size:12px;font-weight:600;cursor:pointer;transition:all 0.15s;border:none;white-space:nowrap}
+.btn-primary{background:var(--blue2);color:#fff}.btn-primary:hover{background:var(--navy)}
+.btn-success{background:var(--green);color:#fff}.btn-success:hover{background:#145d38}
+.btn-danger{background:var(--red);color:#fff}.btn-danger:hover{background:#9b2d23}
+.btn-warning{background:var(--orange);color:#fff}.btn-warning:hover{background:#b05c08}
+.btn-purple{background:var(--purple);color:#fff}.btn-purple:hover{background:#53287e}
+.btn-outline{background:var(--card-bg);color:var(--blue2);border:1.5px solid var(--blue2)!important}.btn-outline:hover{background:var(--light)}
+.btn-ghost{background:var(--card-bg);color:var(--gray);border:1.5px solid var(--border)!important}.btn-ghost:hover{border-color:var(--gray)!important}
+.btn-sm{padding:5px 11px;font-size:11px}
+.btn-xs{padding:3px 8px;font-size:10px}
+.btn:disabled{opacity:0.4;cursor:not-allowed}
+
+/* ===== CARDS ===== */
+.card{background:var(--card-bg);border:1px solid var(--border);border-radius:12px;transition:background 0.3s}
+.card-header{padding:13px 16px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
+.card-title{font-size:13px;font-weight:700;color:var(--text)}
+.card-body{padding:16px}
+
+/* ===== STATS ===== */
+.stat{background:var(--card-bg);border:1px solid var(--border);border-radius:10px;padding:14px;border-top:3px solid var(--border);transition:all 0.2s;cursor:default}
+.stat:hover{transform:translateY(-2px);box-shadow:0 4px 16px rgba(0,0,0,0.08)}
+.s1{border-top-color:var(--blue2)}.s2{border-top-color:var(--accent)}.s3{border-top-color:var(--green)}
+.s4{border-top-color:var(--red)}.s5{border-top-color:var(--purple)}.s6{border-top-color:var(--orange)}
+.stat-ico{width:34px;height:34px;border-radius:8px;display:flex;align-items:center;justify-content:center;font-size:16px;margin-bottom:8px}
+.s1 .stat-ico{background:#e8f0f9;color:var(--blue2)}.s2 .stat-ico{background:#faf3e0;color:#a07a10}
+.s3 .stat-ico{background:#e8f8ee;color:var(--green)}.s4 .stat-ico{background:#fdf3f3;color:var(--red)}
+.s5 .stat-ico{background:#f3eafa;color:var(--purple)}.s6 .stat-ico{background:#fef3e8;color:var(--orange)}
+.stat-num{font-size:24px;font-weight:900;color:var(--text)}
+.stat-lbl{font-size:10px;color:var(--gray);margin-top:2px}
+.stat-trend{font-size:10px;margin-top:5px}
+.tu{color:var(--green)}.td{color:var(--red)}
+
+/* ===== TABLE ===== */
+.tbl-wrap{overflow-x:auto}
+.dtbl{width:100%;border-collapse:collapse;font-size:11px}
+.dtbl th{background:var(--light);padding:8px 10px;text-align:right;font-weight:700;font-size:10px;color:var(--blue2);border-bottom:1.5px solid var(--border);white-space:nowrap}
+.dtbl td{padding:8px 10px;border-bottom:0.5px solid var(--border);vertical-align:middle;color:var(--text)}
+.dtbl tr:hover td{background:var(--light)}
+.dtbl tr:last-child td{border-bottom:none}
+
+/* ===== PILLS ===== */
+.pill{display:inline-block;padding:2px 9px;border-radius:20px;font-size:10px;font-weight:700}
+.p-ip{background:#e8f0f9;color:var(--blue2)}.p-done{background:#e8f8ee;color:var(--green)}
+.p-ns{background:#f1efe8;color:#6b7a8d}.p-halt{background:#fdf3f3;color:var(--red)}
+.p-pend{background:#fef3e8;color:var(--orange)}.p-appr{background:#e8f8ee;color:var(--green)}
+.p-rej{background:#fdf3f3;color:var(--red)}.p-draft{background:#f1efe8;color:#6b7a8d}
+
+/* role badges */
+.rb{padding:2px 8px;border-radius:10px;font-size:10px;font-weight:700}
+.rb-s{background:#0d2137;color:#e6c96e}.rb-o{background:#1a4a7a;color:#fff}
+.rb-m{background:#1a7a4a;color:#fff}.rb-u{background:#e8f0f9;color:var(--blue2)}.rb-v{background:#f1efe8;color:#6b7a8d}
+
+/* ===== FORMS ===== */
+.form-row{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px}
+.form-row.g1{grid-template-columns:1fr}.form-row.g3{grid-template-columns:1fr 1fr 1fr}
+.f{display:flex;flex-direction:column;gap:4px}
+.f label{font-size:11px;font-weight:700;color:var(--text)}
+.f .req{color:var(--red)}
+.f input,.f select,.f textarea{border:1.5px solid var(--border);border-radius:6px;padding:7px 10px;font-family:'Cairo',sans-serif;font-size:12px;color:var(--text);background:var(--input-bg);direction:rtl;outline:none;width:100%;transition:border-color 0.2s}
+.f input:focus,.f select:focus,.f textarea:focus{border-color:var(--blue2);box-shadow:0 0 0 2px rgba(37,99,168,0.1)}
+.f textarea{resize:vertical;min-height:64px}
+.f input:disabled,.f select:disabled,.f textarea:disabled{background:var(--light);color:var(--gray);cursor:not-allowed}
+.f .hint{font-size:10px;color:var(--gray);margin-top:2px}
+.f .ferr{font-size:10px;color:var(--red);margin-top:2px;display:none}
+.invalid{border-color:var(--red)!important}
+
+/* ===== MODAL ===== */
+.modal-overlay{position:fixed;inset:0;background:rgba(13,33,55,0.6);z-index:500;display:none;align-items:center;justify-content:center;padding:16px}
+.modal-overlay.open{display:flex}
+.modal{background:var(--card-bg);border-radius:12px;width:100%;max-width:580px;max-height:92vh;overflow-y:auto;border:1px solid var(--border)}
+.modal-lg{max-width:820px}
+.modal-header{background:var(--navy);color:#fff;padding:14px 18px;border-radius:12px 12px 0 0;display:flex;align-items:center;justify-content:space-between}
+.modal-title{font-size:14px;font-weight:700}
+.modal-close{background:none;border:none;color:rgba(255,255,255,0.7);font-size:20px;cursor:pointer;font-family:'Cairo',sans-serif;line-height:1}
+.modal-close:hover{color:#fff}
+.modal-body{padding:18px}
+.modal-footer{padding:12px 18px;border-top:1px solid var(--border);display:flex;gap:8px;flex-wrap:wrap}
+
+/* ===== ALERT BARS ===== */
+.alert{padding:9px 12px;border-radius:7px;font-size:12px;display:flex;align-items:center;gap:8px;margin-bottom:12px}
+.a-info{background:#e8f0f9;border:1px solid var(--border);color:var(--blue2);border-right:4px solid var(--blue2)}
+.a-warn{background:#fff9e8;border:1px solid #e6c96e;color:#7a5a00;border-right:4px solid var(--accent)}
+.a-success{background:#e8f8ee;border:1px solid #9fe1cb;color:#0f5e36;border-right:4px solid var(--green)}
+.a-danger{background:#fdf3f3;border:1px solid #f7c1c1;color:var(--red);border-right:4px solid var(--red)}
+
+/* ===== SEARCH ===== */
+.search-bar{display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap}
+.search-bar input,.search-bar select{padding:7px 11px;border:1.5px solid var(--border);border-radius:7px;font-family:'Cairo',sans-serif;font-size:12px;outline:none;direction:rtl;color:var(--text);background:var(--input-bg);transition:border-color 0.2s}
+.search-bar input{flex:1;min-width:180px}
+.search-bar input:focus,.search-bar select:focus{border-color:var(--blue2)}
+
+/* ===== PROGRESS ===== */
+.prog-mini{display:inline-flex;align-items:center;gap:5px}
+.prog-bar{width:70px;height:6px;background:var(--border);border-radius:4px;overflow:hidden;display:inline-block}
+.prog-fill{height:100%;border-radius:4px;background:var(--blue2)}
+.prog-big{height:10px;background:var(--border);border-radius:6px;overflow:hidden;margin:6px 0}
+.prog-big-fill{height:100%;border-radius:6px;transition:width 0.4s}
+
+/* ===== ACTIVITIES TABLE (Form) ===== */
+.form-top{background:var(--navy);color:#fff;padding:16px 22px;display:flex;align-items:center;gap:12px;border-radius:12px 12px 0 0}
+.form-top-logo{width:44px;height:44px;border-radius:50%;background:rgba(200,168,75,0.12);border:2px solid var(--accent);display:flex;align-items:center;justify-content:center;font-weight:900;font-size:16px;color:var(--accent);flex-shrink:0}
+.fsec-hdr{background:var(--blue);color:#fff;padding:8px 22px;display:flex;align-items:center;gap:8px;font-size:12px;font-weight:700}
+.fsec-num{width:20px;height:20px;border-radius:50%;background:var(--accent);color:var(--navy);display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:900;flex-shrink:0}
+.fsec-body{padding:16px 22px;background:var(--card-bg);border-bottom:1px solid var(--border)}
+.act-wrap{overflow-x:auto;padding:0 22px 14px;background:var(--card-bg)}
+.act-tbl{border-collapse:collapse;font-size:10px;min-width:1400px;width:100%}
+.act-tbl th{background:var(--navy);color:#fff;padding:7px 6px;text-align:center;font-size:9px;font-weight:700;border:1px solid #2a5080;white-space:nowrap}
+.act-tbl td{padding:5px;border:1px solid var(--border);vertical-align:top;text-align:center}
+.act-tbl tr:nth-child(even) td{background:var(--light)}
+.act-tbl td input,.act-tbl td select,.act-tbl td textarea{border:1px solid var(--border);border-radius:4px;padding:4px;font-size:10px;width:100%;min-width:72px;background:var(--input-bg);direction:rtl;font-family:'Cairo',sans-serif;outline:none;color:var(--text)}
+.act-tbl td textarea{min-height:50px;resize:vertical}
+.ntd{background:var(--navy)!important;color:var(--accent2)!important;font-weight:900!important;width:26px}
+.add-row-btn{display:inline-flex;align-items:center;gap:5px;margin:8px 22px;padding:6px 14px;background:var(--blue2);color:#fff;border:none;border-radius:6px;cursor:pointer;font-family:'Cairo',sans-serif;font-size:11px;font-weight:600}
+.track-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px;padding:16px 22px;background:var(--card-bg)}
+.radios{display:flex;gap:8px;flex-wrap:wrap;margin-top:4px}
+.radios label{display:flex;align-items:center;gap:5px;font-size:11px;cursor:pointer;background:var(--card-bg);border:1.5px solid var(--border);padding:4px 10px;border-radius:20px;transition:all 0.15s;color:var(--text)}
+.radios label:has(input:checked){background:var(--blue2);color:#fff;border-color:var(--blue2)}
+.sign-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;padding:16px 22px;background:var(--card-bg)}
+.sign-box{border:1px solid var(--border);border-radius:8px;padding:12px;background:var(--card-bg);text-align:center}
+.sign-box-title{font-size:10px;font-weight:700;color:var(--blue2);border-bottom:1px solid var(--border);padding-bottom:6px;margin-bottom:8px}
+.sign-line{border-bottom:1px dashed var(--border);height:34px;margin-bottom:5px}
+.sign-lbl{font-size:9px;color:var(--gray)}
+.form-actions{padding:14px 22px;background:var(--light);border-top:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;border-radius:0 0 12px 12px}
+
+/* ===== PERMISSION MATRIX ===== */
+.perm-matrix{width:100%;border-collapse:collapse;font-size:11px}
+.perm-matrix th{background:var(--light);padding:8px 10px;text-align:right;font-weight:700;font-size:10px;color:var(--blue2);border:1px solid var(--border)}
+.perm-matrix td{padding:8px 10px;border:1px solid var(--border);text-align:center;vertical-align:middle;color:var(--text)}
+.perm-matrix tr:nth-child(even) td{background:var(--light)}
+.p-yes{color:var(--green);font-size:15px;font-weight:700}.p-no{color:var(--red);font-size:15px;font-weight:700}.p-cond{color:var(--orange);font-size:13px}
+
+/* ===== AUDIT LOG ===== */
+.log-entry{padding:9px 12px;border-right:3px solid var(--border);margin-bottom:7px;background:var(--card-bg);border-radius:0 6px 6px 0}
+.le-edit{border-right-color:var(--orange)}.le-approve{border-right-color:var(--green)}
+.le-reject{border-right-color:var(--red)}.le-create{border-right-color:var(--blue2)}
+.le-delete{border-right-color:var(--red)}.le-login{border-right-color:var(--gray)}
+.le-reset{border-right-color:var(--purple)}.le-zero{border-right-color:#c00}
+.log-meta{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:3px}
+.log-user{font-weight:700;font-size:11px;color:var(--text)}
+.log-time{font-size:9px;color:var(--gray);margin-right:auto}
+.log-ip{font-size:9px;color:var(--gray);background:var(--light);padding:1px 5px;border-radius:4px}
+
+/* ===== REPORT CARDS ===== */
+.report-card{background:var(--card-bg);border:1px solid var(--border);border-radius:10px;padding:16px;margin-bottom:12px;display:flex;align-items:center;gap:14px;transition:all 0.2s;cursor:pointer}
+.report-card:hover{border-color:var(--blue2);box-shadow:0 2px 12px rgba(37,99,168,0.1)}
+.rc-ico{width:42px;height:42px;border-radius:10px;display:flex;align-items:center;justify-content:center;font-size:20px;flex-shrink:0}
+.rc-info{flex:1}
+.rc-title{font-size:13px;font-weight:700;color:var(--text);margin-bottom:3px}
+.rc-sub{font-size:11px;color:var(--gray)}
+.rc-actions{display:flex;gap:6px;flex-wrap:wrap}
+
+/* ZERO DATA MODAL */
+.danger-box{background:#fdf3f3;border:2px solid var(--red);border-radius:10px;padding:16px;text-align:center;margin-bottom:16px}
+.danger-box .big-icon{font-size:40px;margin-bottom:8px}
+.danger-box h3{color:var(--red);font-size:16px;font-weight:700;margin-bottom:6px}
+.danger-box p{font-size:12px;color:#7a2020;line-height:1.7}
+.confirm-type{font-size:12px;color:var(--text);margin-bottom:8px;font-weight:600}
+
+/* ===== USER MGT ===== */
+.user-row{display:flex;align-items:center;gap:12px;padding:10px 14px;background:var(--card-bg);border:1px solid var(--border);border-radius:8px;margin-bottom:7px;flex-wrap:wrap}
+.user-av{width:38px;height:38px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:13px;flex-shrink:0}
+.ua-s{background:var(--accent);color:var(--navy)}.ua-o{background:var(--blue2);color:#fff}
+.ua-m{background:var(--green);color:#fff}.ua-u{background:#b8d0e8;color:var(--navy)}.ua-v{background:#aaa;color:#fff}
+.user-info{flex:1}
+.user-name{font-size:13px;font-weight:700;color:var(--text)}
+.user-meta{font-size:10px;color:var(--gray)}
+.user-status{width:8px;height:8px;border-radius:50%;flex-shrink:0}
+.us-active{background:var(--green)}.us-disabled{background:var(--red)}
+
+/* PREVIEW */
+.preview-wrap{background:#f8f9fa;padding:20px;border-radius:8px}
+.preview-header{background:var(--navy);color:#fff;padding:16px;border-radius:8px 8px 0 0;margin:-20px -20px 16px -20px}
+.preview-sec{margin-bottom:16px}
+.preview-sec h4{font-size:12px;font-weight:700;color:var(--blue2);border-bottom:1px solid var(--border);padding-bottom:6px;margin-bottom:8px}
+.preview-field{display:flex;margin-bottom:6px;font-size:12px}
+.pf-lbl{font-weight:700;color:var(--gray);width:140px;flex-shrink:0}
+.pf-val{color:var(--text)}
+
+/* ===== TOAST ===== */
+.toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%) translateY(80px);background:var(--navy);color:#fff;padding:10px 20px;border-radius:8px;font-size:12px;font-weight:600;border-right:4px solid var(--accent);transition:transform 0.3s;z-index:9999;white-space:nowrap;max-width:90vw;text-align:center}
+.toast.show{transform:translateX(-50%) translateY(0)}
+.toast.t-success{border-right-color:var(--green)}.toast.t-danger{border-right-color:var(--red)}.toast.t-warn{border-right-color:var(--accent)}
+
+/* ===== CHART CONTAINER ===== */
+.chart-wrap{position:relative;height:220px;width:100%}
+.chart-sm{height:180px}
+
+/* ===== FORGOT PASSWORD ===== */
+.fgt-box{background:var(--light);border:1px solid var(--border);border-radius:8px;padding:14px;margin-top:12px;display:none}
+
+/* ===== STATUS INDICATOR ===== */
+.sys-status{display:flex;align-items:center;gap:6px;font-size:10px;padding:5px 10px;border-radius:6px;background:rgba(26,122,74,0.12);color:var(--green);border:1px solid rgba(26,122,74,0.2)}
+.sys-dot{width:7px;height:7px;border-radius:50%;background:var(--green);animation:pulse 1.5s infinite}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:0.4}}
+
+/* ===== RESPONSIVE ===== */
+@media(max-width:768px){
+  .login-left{display:none}
+  .sidebar{display:none}
+  .grid4{grid-template-columns:1fr 1fr}
+  .sign-grid{grid-template-columns:1fr 1fr}
+  .track-grid{grid-template-columns:1fr}
+  .form-row{grid-template-columns:1fr}
+  .form-row.g3{grid-template-columns:1fr}
+  .main{padding:14px}
+  .tb-title,.tb-sub{display:none}
+}
+@media(max-width:480px){.grid4{grid-template-columns:1fr}.grid2{grid-template-columns:1fr}}
+@media print{
+  .topbar,.sidebar,.form-actions,.ph .flex,.add-row-btn,.modal-overlay,.toast,.btn{display:none!important}
+  .main{padding:0}
+  body{background:#fff;color:#000}
+}
+</style>
 </head>
 <body>
-  <!-- App root — JS renders everything -->
-  <div id="app">
-    <div id="loading-screen">
-      <div class="ls-logo">أ.م</div>
-      <div class="ls-title">نظام إدارة الأداء المؤسسي</div>
-      <div class="ls-spinner"></div>
+
+<!-- ================== LOGIN ================== -->
+<div id="login-page">
+  <div class="login-left">
+    <div class="ll-logo">أ.م</div>
+    <div class="ll-brand">
+      <h1>نظام إدارة الأداء المؤسسي</h1>
+      <p>قسم الأداء المؤسسي<br>منصة متابعة وتنفيذ الخطط السنوية<br>الإصدار 3.0 — 2025</p>
+      <div class="ll-div"></div>
+      <p>🔐 نظام محمي ومشفّر<br>🛡 حماية SSL — تشفير AES-256</p>
+    </div>
+    <div class="ll-stats">
+      <div class="lls"><div class="num">٢٤</div><div class="lbl">دائرة</div></div>
+      <div class="lls"><div class="num">١٢٧</div><div class="lbl">نشاط</div></div>
+      <div class="lls"><div class="num">٨٤٪</div><div class="lbl">إنجاز</div></div>
+    </div>
+    <div class="ll-security">🔒 بيانات محمية | تشفير كامل<br>لا يُحفظ أي نشاط خارج النظام<br>جميع المحاولات مسجّلة ومراقبة</div>
+  </div>
+  <div class="login-right">
+    <div class="login-box">
+      <h2>تسجيل الدخول 🔐</h2>
+      <p class="sub">مرحباً بك في نظام إدارة الأداء المؤسسي</p>
+      <div class="err-bar" id="lerr">⚠️ <span id="lerr-msg">بيانات الدخول غير صحيحة</span></div>
+      <div class="fld">
+        <label><span class="req">*</span> اسم المستخدم</label>
+        <input type="text" class="inp" id="lu" placeholder="أدخل اسم المستخدم" autocomplete="username">
+      </div>
+      <div class="fld">
+        <label><span class="req">*</span> كلمة المرور</label>
+        <div class="pw-wrap">
+          <input type="password" class="inp" id="lp" placeholder="••••••••" autocomplete="current-password" id="lp">
+          <button class="pw-eye" onclick="togglePw('lp',this)" type="button">👁</button>
+        </div>
+      </div>
+      <div class="login-opts">
+        <label class="chk-label"><input type="checkbox" id="remember-me"> تذكّرني</label>
+        <a href="#" class="fgt-link" onclick="toggleForgot(event)">نسيت كلمة المرور؟</a>
+      </div>
+      <div class="fgt-box" id="fgt-box">
+        <div class="f mb8">
+          <label>أدخل اسم المستخدم لإعادة التعيين</label>
+          <input type="text" class="inp" id="fgt-user" placeholder="اسم المستخدم">
+        </div>
+        <button class="btn btn-warning w100" onclick="resetPasswordRequest()">إرسال طلب إعادة التعيين</button>
+      </div>
+      <div class="attempts-bar" id="attempts-bar"></div>
+      <button class="login-btn" id="login-btn" onclick="doLogin()">تسجيل الدخول ←</button>
+      <div class="demo-wrap">
+        <h4>🔑 حسابات تجريبية (انقر للملء):</h4>
+        <div class="demo-row" onclick="fill('superadmin','admin123')"><span class="rc rc-s">مشرف عام</span><span>superadmin</span><span style="margin-right:auto;color:var(--gray);font-size:10px">جميع الصلاحيات</span></div>
+        <div class="demo-row" onclick="fill('opm_user','opm123')"><span class="rc rc-o">قسم الأداء</span><span>opm_user</span><span style="margin-right:auto;color:var(--gray);font-size:10px">اعتماد + تقارير</span></div>
+        <div class="demo-row" onclick="fill('dept_mgr','mgr123')"><span class="rc rc-m">مدير دائرة</span><span>dept_mgr</span><span style="margin-right:auto;color:var(--gray);font-size:10px">تعبئة + إرسال</span></div>
+        <div class="demo-row" onclick="fill('dept_user','user123')"><span class="rc rc-u">موظف</span><span>dept_user</span><span style="margin-right:auto;color:var(--gray);font-size:10px">تعبئة فقط</span></div>
+        <div class="demo-row" onclick="fill('viewer','view123')"><span class="rc rc-v">عرض</span><span>viewer</span><span style="margin-right:auto;color:var(--gray);font-size:10px">قراءة فقط</span></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ================== APP ================== -->
+<div id="app-page" class="hidden">
+
+  <div class="topbar">
+    <div class="tb-brand">
+      <div class="tb-logo">أ.م</div>
+      <div>
+        <div class="tb-title">نظام إدارة الأداء المؤسسي</div>
+        <div class="tb-sub">قسم الأداء المؤسسي — v3.0</div>
+      </div>
+    </div>
+    <div class="tb-right">
+      <div class="sys-status"><div class="sys-dot"></div>النظام يعمل</div>
+      <div class="user-chip">
+        <div class="ua" id="ua-el">م</div>
+        <span id="uc-name">مستخدم</span>
+        <span id="uc-rb" class="rb rb-u">موظف</span>
+      </div>
+      <div class="notif-wrap">
+        <button class="tb-btn" onclick="openM('m-notif')">🔔</button>
+        <div class="notif-badge" id="notif-cnt">2</div>
+      </div>
+      <button class="dark-toggle" onclick="toggleDark()" id="dark-btn">🌙</button>
+      <button class="tb-btn" onclick="openM('m-audit')">📋 السجل</button>
+      <button class="tb-btn" onclick="doLogout()">خروج ↩</button>
     </div>
   </div>
 
-  <!-- Chart.js CDN -->
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.0/chart.umd.min.js"></script>
-  <!-- Main Application Bundle -->
-  <script src="/js/app.js"></script>
-</body>
-</html>
-
-
-// ============================================================
-// FILE: public/css/main.css
-// ============================================================
-/* See full CSS in the artifact opm-full-project.
-   This file is the source — built to public/css/main.min.css */
-@import url('https://fonts.googleapis.com/css2?family=Cairo:wght@300;400;600;700;900&display=swap');
-
-:root {
-  --navy:    #0d2137;
-  --blue:    #1a4a7a;
-  --blue2:   #2563a8;
-  --accent:  #c8a84b;
-  --green:   #1a7a4a;
-  --red:     #c0392b;
-  --orange:  #d4700a;
-  --purple:  #6c3483;
-  --gray:    #6b7a8d;
-  --bg:      #f4f7fb;
-  --card-bg: #fff;
-  --text:    #0d2137;
-  --border:  #b8d0e8;
-  --input-bg:#fff;
-}
-
-[data-theme="dark"] {
-  --bg:      #0f1923;
-  --card-bg: #1a2a3a;
-  --text:    #e8f0fa;
-  --border:  #2a4060;
-  --input-bg:#1e3048;
-}
-
-* { box-sizing: border-box; margin: 0; padding: 0; }
-body {
-  font-family: 'Cairo', sans-serif;
-  background: var(--bg);
-  color: var(--text);
-  min-height: 100vh;
-  direction: rtl;
-}
-
-/* Loading Screen */
-#loading-screen {
-  display: flex; flex-direction: column;
-  align-items: center; justify-content: center;
-  min-height: 100vh; gap: 16px;
-}
-.ls-logo {
-  width: 72px; height: 72px; border-radius: 50%;
-  background: var(--navy); color: var(--accent);
-  font-size: 24px; font-weight: 900;
-  display: flex; align-items: center; justify-content: center;
-}
-.ls-title { font-size: 18px; font-weight: 700; color: var(--navy); }
-.ls-spinner {
-  width: 36px; height: 36px; border-radius: 50%;
-  border: 3px solid var(--border);
-  border-top-color: var(--blue2);
-  animation: spin 0.8s linear infinite;
-}
-@keyframes spin { to { transform: rotate(360deg); } }
-
-
-// ============================================================
-// FILE: public/js/app.js
-// ============================================================
-/**
- * نظام الأداء المؤسسي — Frontend Application
- * Vanilla JS SPA — communicates with Express API
- */
-'use strict';
-
-// ── State ──────────────────────────────────────────────────
-const State = {
-  user:        null,
-  currentPage: 'dashboard',
-  darkMode:    localStorage.getItem('opm_dark') === '1',
-  forms:       [],
-  users:       [],
-  depts:       [],
-  charts:      {},
-  cache:       {}
-};
-
-// ── API Helper ─────────────────────────────────────────────
-const API = {
-  async req(method, url, body) {
-    const opts = {
-      method,
-      headers: { 'Content-Type': 'application/json' },
-      credentials: 'include'
-    };
-    if (body) opts.body = JSON.stringify(body);
-    const res = await fetch(url, opts);
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-    return data;
-  },
-  get:    (url)       => API.req('GET',    url),
-  post:   (url, body) => API.req('POST',   url, body),
-  put:    (url, body) => API.req('PUT',    url, body),
-  delete: (url)       => API.req('DELETE', url)
-};
-
-// ── Router ─────────────────────────────────────────────────
-const Router = {
-  routes: {},
-  register(name, fn) { this.routes[name] = fn; },
-  async navigate(page, params = {}) {
-    if (!this.routes[page]) return;
-    State.currentPage = page;
-    document.querySelectorAll('.nav-item').forEach(el => {
-      el.classList.toggle('active', el.dataset.page === page);
-    });
-    await this.routes[page](params);
-  }
-};
-
-// ── Toast ──────────────────────────────────────────────────
-function toast(msg, type = 'info') {
-  let el = document.getElementById('toast');
-  if (!el) {
-    el = document.createElement('div');
-    el.id = 'toast';
-    el.style.cssText = 'position:fixed;bottom:20px;left:50%;transform:translateX(-50%) translateY(80px);background:#0d2137;color:#fff;padding:10px 20px;border-radius:8px;font-size:13px;font-weight:600;transition:transform 0.3s;z-index:9999;border-right:4px solid #c8a84b;font-family:Cairo,sans-serif';
-    document.body.appendChild(el);
-  }
-  const colors = { success: '#1a7a4a', danger: '#c0392b', warn: '#c8a84b', info: '#2563a8' };
-  el.style.borderRightColor = colors[type] || colors.info;
-  el.textContent = msg;
-  el.style.transform = 'translateX(-50%) translateY(0)';
-  clearTimeout(el._t);
-  el._t = setTimeout(() => { el.style.transform = 'translateX(-50%) translateY(80px)'; }, 3500);
-}
-
-// ── Auth ───────────────────────────────────────────────────
-async function checkSession() {
-  try {
-    const { user } = await API.get('/auth/me');
-    State.user = user;
-    return true;
-  } catch { return false; }
-}
-
-async function login(username, password) {
-  const { user } = await API.post('/auth/login', { username, password });
-  State.user = user;
-  return user;
-}
-
-async function logout() {
-  await API.post('/auth/logout');
-  State.user = null;
-  renderLogin();
-}
-
-// ── Render Login ───────────────────────────────────────────
-function renderLogin() {
-  document.getElementById('app').innerHTML = `
-    <div style="display:flex;min-height:100vh">
-      <div style="width:40%;background:#0d2137;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:48px 36px">
-        <div style="width:80px;height:80px;border-radius:50%;background:rgba(200,168,75,.12);border:2px solid #c8a84b;display:flex;align-items:center;justify-content:center;font-size:28px;font-weight:900;color:#c8a84b;margin-bottom:20px">أ.م</div>
-        <h1 style="color:#fff;font-size:20px;font-weight:700;text-align:center;margin-bottom:8px">نظام إدارة الأداء المؤسسي</h1>
-        <p style="color:rgba(255,255,255,.5);font-size:12px;text-align:center;line-height:1.8">قسم الأداء المؤسسي<br>الإصدار 3.0 — 2025</p>
+  <div class="app-layout">
+    <div class="sidebar">
+      <div class="sb-sec">
+        <div class="sb-lbl">الرئيسية</div>
+        <div class="nav-item active" onclick="goPage('dashboard')"><span class="ico">🏠</span> لوحة التحكم</div>
+        <div class="nav-item" id="nav-nf" onclick="goPage('newform')"><span class="ico">➕</span> استمارة جديدة</div>
+        <div class="nav-item" onclick="goPage('forms')"><span class="ico">📋</span> الاستمارات <span class="nb" id="nb-forms">5</span></div>
       </div>
-      <div style="flex:1;background:var(--card-bg);display:flex;align-items:center;justify-content:center;padding:40px">
-        <div style="width:100%;max-width:400px">
-          <h2 style="font-size:22px;font-weight:700;margin-bottom:4px;color:var(--text)">تسجيل الدخول 🔐</h2>
-          <p style="font-size:12px;color:var(--gray);margin-bottom:24px">مرحباً بك في نظام إدارة الأداء المؤسسي</p>
-          <div id="login-err" style="display:none;background:#fdf3f3;border:1px solid #f7c1c1;border-right:4px solid #c0392b;border-radius:6px;padding:8px 12px;font-size:12px;color:#c0392b;margin-bottom:12px"></div>
-          <div style="margin-bottom:14px">
-            <label style="font-size:12px;font-weight:700;display:block;margin-bottom:4px;color:var(--text)">اسم المستخدم <span style="color:red">*</span></label>
-            <input id="li-user" type="text" placeholder="أدخل اسم المستخدم" style="width:100%;padding:10px 14px;border:1.5px solid var(--border);border-radius:8px;font-family:Cairo,sans-serif;font-size:13px;color:var(--text);background:var(--input-bg);direction:rtl;outline:none">
-          </div>
-          <div style="margin-bottom:14px">
-            <label style="font-size:12px;font-weight:700;display:block;margin-bottom:4px;color:var(--text)">كلمة المرور <span style="color:red">*</span></label>
-            <input id="li-pass" type="password" placeholder="••••••••" style="width:100%;padding:10px 14px;border:1.5px solid var(--border);border-radius:8px;font-family:Cairo,sans-serif;font-size:13px;color:var(--text);background:var(--input-bg);direction:rtl;outline:none">
-          </div>
-          <button onclick="doLoginUI()" style="width:100%;padding:12px;background:#2563a8;color:#fff;border:none;border-radius:8px;font-family:Cairo,sans-serif;font-size:15px;font-weight:700;cursor:pointer">تسجيل الدخول ←</button>
-        </div>
+      <div class="sb-sep"></div>
+      <div class="sb-sec">
+        <div class="sb-lbl">المتابعة</div>
+        <div class="nav-item" id="nav-apv" onclick="goPage('approve')"><span class="ico">✅</span> الاعتماد <span class="nb" id="nb-apv">2</span></div>
+        <div class="nav-item" onclick="goPage('reports')"><span class="ico">📊</span> التقارير</div>
+        <div class="nav-item" onclick="goPage('charts')"><span class="ico">📈</span> الرسوم البيانية</div>
       </div>
-    </div>`;
-  document.getElementById('li-pass').addEventListener('keydown', e => { if (e.key === 'Enter') doLoginUI(); });
-}
-
-async function doLoginUI() {
-  const u = document.getElementById('li-user').value.trim();
-  const p = document.getElementById('li-pass').value;
-  const err = document.getElementById('login-err');
-  if (!u || !p) { err.textContent = 'يُرجى ملء جميع الحقول'; err.style.display = 'block'; return; }
-  try {
-    await login(u, p);
-    err.style.display = 'none';
-    renderApp();
-  } catch (e) {
-    err.textContent = e.message || 'بيانات الدخول غير صحيحة';
-    err.style.display = 'block';
-  }
-}
-
-// ── Render App Shell ───────────────────────────────────────
-function renderApp() {
-  const u = State.user;
-  const isSup = u.role === 'superadmin';
-  const isOPM = ['superadmin','opm'].includes(u.role);
-  const canWrite = u.role !== 'viewer';
-
-  const roleBadge = {
-    superadmin: ['مشرف عام','#0d2137','#e6c96e'],
-    opm:        ['قسم الأداء','#1a4a7a','#fff'],
-    manager:    ['مدير دائرة','#1a7a4a','#fff'],
-    user:       ['موظف دائرة','#e8f0f9','#2563a8'],
-    viewer:     ['عرض فقط','#f1efe8','#6b7a8d']
-  }[u.role] || ['—','#eee','#333'];
-
-  document.getElementById('app').innerHTML = `
-    <!-- Topbar -->
-    <div style="background:#0d2137;color:#fff;padding:0 20px;display:flex;align-items:center;justify-content:space-between;height:56px;border-bottom:3px solid #c8a84b;position:sticky;top:0;z-index:200;font-family:Cairo,sans-serif">
-      <div style="display:flex;align-items:center;gap:10px">
-        <div style="width:32px;height:32px;border-radius:50%;background:rgba(200,168,75,.2);border:1.5px solid #c8a84b;display:flex;align-items:center;justify-content:center;font-weight:900;font-size:11px;color:#c8a84b">أ.م</div>
-        <div>
-          <div style="font-size:13px;font-weight:700">نظام إدارة الأداء المؤسسي</div>
-          <div style="font-size:9px;opacity:.5">قسم الأداء المؤسسي — v3.0</div>
-        </div>
+      <div class="sb-sep"></div>
+      <div class="sb-sec" id="admin-nav">
+        <div class="sb-lbl">إدارة النظام</div>
+        <div class="nav-item" onclick="goPage('users')"><span class="ico">👥</span> المستخدمون</div>
+        <div class="nav-item" onclick="goPage('depts')"><span class="ico">🏢</span> الدوائر</div>
+        <div class="nav-item" onclick="goPage('perms')"><span class="ico">🔐</span> الصلاحيات</div>
+        <div class="nav-item" onclick="goPage('zero')"><span class="ico">⚠️</span> تصفير البيانات</div>
+        <div class="nav-item" onclick="goPage('backup')"><span class="ico">💾</span> النسخ الاحتياطي</div>
       </div>
-      <div style="display:flex;align-items:center;gap:8px">
-        <div style="display:flex;align-items:center;gap:7px;background:rgba(255,255,255,.08);padding:4px 10px;border-radius:18px;font-size:11px">
-          <span>${u.fullname}</span>
-          <span style="padding:2px 8px;border-radius:10px;font-size:9px;font-weight:700;background:${roleBadge[0]};color:${roleBadge[1]}">${roleBadge[2]}</span>
-        </div>
-        <button onclick="toggleDarkMode()" style="background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.2);color:#fff;padding:4px 8px;border-radius:6px;cursor:pointer;font-size:14px" id="dark-btn">${State.darkMode?'☀️':'🌙'}</button>
-        <button onclick="Router.navigate('audit')" style="background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.2);color:#fff;padding:4px 10px;border-radius:6px;cursor:pointer;font-size:11px;font-family:Cairo,sans-serif">📋 السجل</button>
-        <button onclick="logout()" style="background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.2);color:#fff;padding:4px 10px;border-radius:6px;cursor:pointer;font-size:11px;font-family:Cairo,sans-serif">خروج ↩</button>
+      <div class="sb-sep"></div>
+      <div class="sb-sec">
+        <div class="nav-item" onclick="openM('m-audit')"><span class="ico">📋</span> سجل النشاط</div>
+        <div class="nav-item" onclick="window.print()"><span class="ico">🖨</span> طباعة</div>
       </div>
     </div>
 
-    <!-- Layout -->
-    <div style="display:flex;min-height:calc(100vh - 56px)">
-      <!-- Sidebar -->
-      <div style="width:220px;background:var(--card-bg);border-left:1px solid var(--border);padding:14px 0;position:sticky;top:56px;height:calc(100vh - 56px);overflow-y:auto">
-        ${navItem('dashboard','🏠','لوحة التحكم',true)}
-        ${canWrite ? navItem('newform','➕','استمارة جديدة') : ''}
-        ${navItem('forms','📋','الاستمارات')}
-        ${isOPM ? navItem('approve','✅','الاعتماد') : ''}
-        ${navItem('reports','📊','التقارير')}
-        ${navItem('charts','📈','الرسوم البيانية')}
-        <hr style="border:none;border-top:1px solid var(--border);margin:6px 10px">
-        ${isSup ? navItem('users','👥','المستخدمون') : ''}
-        ${isSup ? navItem('depts','🏢','الدوائر') : ''}
-        ${isSup ? navItem('perms','🔐','الصلاحيات') : ''}
-        ${isSup ? navItem('zero','⚠️','تصفير البيانات') : ''}
-        ${isSup ? navItem('backup','💾','النسخ الاحتياطي') : ''}
-        <hr style="border:none;border-top:1px solid var(--border);margin:6px 10px">
-        ${navItem('audit','📋','سجل النشاط')}
-      </div>
-      <!-- Main -->
-      <div style="flex:1;padding:22px 26px;overflow-x:hidden;max-width:100%" id="main-content"></div>
-    </div>`;
+    <div class="main">
 
-  if (State.darkMode) document.documentElement.setAttribute('data-theme','dark');
-  Router.navigate('dashboard');
-}
+<!-- ====== DASHBOARD ====== -->
+<div id="p-dashboard">
+  <div class="breadcrumb">الرئيسية > <span>لوحة التحكم</span></div>
+  <div class="ph">
+    <div><div class="ph-title">لوحة التحكم — الخطة السنوية 2025</div><div class="ph-sub" id="today-lbl"></div></div>
+    <div class="flex gap8">
+      <button class="btn btn-outline btn-sm" onclick="goPage('reports')">📊 التقارير</button>
+      <button class="btn btn-primary btn-sm" id="dash-new-btn" onclick="goPage('newform')">➕ استمارة جديدة</button>
+    </div>
+  </div>
+  <div id="role-alert" class="alert a-info mb16"></div>
+  <div class="grid4 mb20" id="dash-stats"></div>
+  <div class="grid2 mb16">
+    <div class="card"><div class="card-header"><div class="card-title">نسب الإنجاز حسب الدائرة</div></div><div class="card-body"><div class="chart-wrap"><canvas id="chart-dept"></canvas></div></div></div>
+    <div class="card"><div class="card-header"><div class="card-title">توزيع حالات الاستمارات</div></div><div class="card-body"><div class="chart-wrap"><canvas id="chart-status"></canvas></div></div></div>
+  </div>
+  <div class="card">
+    <div class="card-header"><div class="card-title">آخر الاستمارات</div><button class="btn btn-outline btn-sm" onclick="goPage('forms')">عرض الكل</button></div>
+    <div class="tbl-wrap"><table class="dtbl"><thead><tr><th>رقم</th><th>الدائرة</th><th>العنوان</th><th>المُعِدّ</th><th>التاريخ</th><th>الإنجاز</th><th>التنفيذ</th><th>الاعتماد</th><th>إجراءات</th></tr></thead><tbody id="dash-tbl"></tbody></table></div>
+  </div>
+</div>
 
-function navItem(page, ico, label, active = false) {
-  return `<div class="nav-item${active?' active':''}" data-page="${page}"
-    onclick="Router.navigate('${page}')"
-    style="display:flex;align-items:center;gap:8px;padding:7px 10px;border-radius:7px;font-size:12px;font-weight:500;color:var(--text);cursor:pointer;transition:all .15s;margin:2px 10px;border:1px solid transparent;user-select:none">
-    <span style="font-size:14px;width:18px;text-align:center">${ico}</span> ${label}
-  </div>`;
-}
+<!-- ====== FORMS LIST ====== -->
+<div id="p-forms" class="hidden">
+  <div class="breadcrumb">الرئيسية > <span>الاستمارات</span></div>
+  <div class="ph"><div><div class="ph-title">📋 الاستمارات</div><div class="ph-sub">جميع الاستمارات المتاحة لمستوى وصولك</div></div><button class="btn btn-primary btn-sm" id="mf-new-btn" onclick="goPage('newform')">➕ جديدة</button></div>
+  <div class="search-bar">
+    <input type="text" id="sf-q" placeholder="بحث..." oninput="renderForms()">
+    <select id="sf-dept" onchange="renderForms()"><option value="">كل الدوائر</option></select>
+    <select id="sf-exec" onchange="renderForms()"><option value="">كل حالات التنفيذ</option><option>قيد التنفيذ</option><option>مكتمل</option><option>لم يبدأ</option><option>متوقف</option></select>
+    <select id="sf-apv" onchange="renderForms()"><option value="">كل الاعتمادات</option><option>معلق</option><option>معتمد</option><option>مرفوض</option><option>مسودة</option></select>
+    <select id="sf-prog" onchange="renderForms()"><option value="">كل نسب الإنجاز</option><option value="0-25">0–25%</option><option value="26-50">26–50%</option><option value="51-75">51–75%</option><option value="76-100">76–100%</option></select>
+  </div>
+  <div class="card"><div class="tbl-wrap"><table class="dtbl"><thead><tr><th>رقم</th><th>الدائرة</th><th>العنوان</th><th>المُعِدّ</th><th>التاريخ</th><th>الإنجاز</th><th>التنفيذ</th><th>الاعتماد</th><th>إجراءات</th></tr></thead><tbody id="forms-tbl"></tbody></table></div></div>
+</div>
 
-// ── Dark Mode ──────────────────────────────────────────────
-function toggleDarkMode() {
-  State.darkMode = !State.darkMode;
-  localStorage.setItem('opm_dark', State.darkMode ? '1' : '0');
-  document.documentElement.setAttribute('data-theme', State.darkMode ? 'dark' : '');
-  const btn = document.getElementById('dark-btn');
-  if (btn) btn.textContent = State.darkMode ? '☀️' : '🌙';
-}
+<!-- ====== APPROVE ====== -->
+<div id="p-approve" class="hidden">
+  <div class="breadcrumb">الرئيسية > <span>الاعتماد</span></div>
+  <div class="ph"><div><div class="ph-title">✅ مراجعة الاستمارات واعتمادها</div><div class="ph-sub" id="apv-sub">الاستمارات بانتظار المراجعة</div></div></div>
+  <div id="apv-alert" class="hidden"></div>
+  <div class="card"><div class="tbl-wrap"><table class="dtbl"><thead><tr><th>رقم</th><th>الدائرة</th><th>العنوان</th><th>المُعِدّ</th><th>التاريخ</th><th>الإنجاز</th><th>الاعتماد</th><th>إجراءات</th></tr></thead><tbody id="apv-tbl"></tbody></table></div></div>
+</div>
 
-// ── Page: Dashboard ────────────────────────────────────────
-Router.register('dashboard', async () => {
-  const mc = document.getElementById('main-content');
-  mc.innerHTML = '<div style="text-align:center;padding:40px;color:var(--gray)">⏳ جارٍ التحميل...</div>';
-  try {
-    const [formsData, summary] = await Promise.all([
-      API.get('/api/forms?limit=5'),
-      API.get('/api/reports/summary').catch(() => ({ stats: {}, byDept: [] }))
-    ]);
-    const s = summary.stats || {};
-    mc.innerHTML = `
-      <div style="margin-bottom:18px"><h2 style="font-size:18px;font-weight:700;color:var(--text)">لوحة التحكم — الخطة السنوية 2025</h2></div>
-      <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-bottom:20px">
-        ${statCard('📋', s.total||0, 'إجمالي الاستمارات', '#2563a8')}
-        ${statCard('📈', (s.avg_progress||0)+'%', 'متوسط الإنجاز', '#c8a84b')}
-        ${statCard('✅', s.completed||0, 'مكتملة', '#1a7a4a')}
-        ${statCard('🕐', s.pending||0, 'بانتظار الاعتماد', '#c0392b')}
-      </div>
-      <div style="background:var(--card-bg);border:1px solid var(--border);border-radius:12px;margin-bottom:20px">
-        <div style="padding:13px 16px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center">
-          <span style="font-size:13px;font-weight:700;color:var(--text)">آخر الاستمارات</span>
-          <button onclick="Router.navigate('forms')" style="background:var(--card-bg);color:#2563a8;border:1.5px solid #2563a8;padding:5px 11px;border-radius:6px;cursor:pointer;font-size:11px;font-family:Cairo,sans-serif">عرض الكل</button>
+<!-- ====== REPORTS ====== -->
+<div id="p-reports" class="hidden">
+  <div class="breadcrumb">الرئيسية > <span>التقارير</span></div>
+  <div class="ph"><div><div class="ph-title">📊 التقارير والإحصائيات</div><div class="ph-sub">نسب الإنجاز للسنة المالية 2025</div></div>
+    <div class="flex gap8">
+      <button class="btn btn-success btn-sm" onclick="exportExcel()">📥 Excel</button>
+      <button class="btn btn-danger btn-sm" onclick="exportPDF()">📄 PDF</button>
+      <button class="btn btn-ghost btn-sm" onclick="window.print()">🖨 طباعة</button>
+    </div>
+  </div>
+  <div class="search-bar">
+    <select id="rp-year"><option>2025</option><option>2024</option><option>2023</option></select>
+    <select id="rp-dept"><option value="">كل الدوائر</option></select>
+    <select id="rp-type"><option value="annual">تقرير سنوي</option><option value="quarterly">فصلي</option><option value="monthly">شهري</option></select>
+    <button class="btn btn-primary btn-sm" onclick="renderReports()">🔍 عرض</button>
+  </div>
+  <div class="grid4 mb16" id="rp-stats"></div>
+  <div class="card">
+    <div class="card-header"><div class="card-title">نسب الإنجاز حسب الدائرة</div></div>
+    <div class="card-body" id="rp-dept-rows"></div>
+  </div>
+  <div class="card mt12" style="margin-top:12px">
+    <div class="card-header"><div class="card-title">قائمة الاستمارات للتقرير</div></div>
+    <div class="tbl-wrap"><table class="dtbl"><thead><tr><th>رقم</th><th>الدائرة</th><th>العنوان</th><th>الإنجاز</th><th>التنفيذ</th><th>الاعتماد</th><th>تنزيل</th></tr></thead><tbody id="rp-tbl"></tbody></table></div>
+  </div>
+</div>
+
+<!-- ====== CHARTS ====== -->
+<div id="p-charts" class="hidden">
+  <div class="breadcrumb">الرئيسية > <span>الرسوم البيانية</span></div>
+  <div class="ph"><div><div class="ph-title">📈 الرسوم البيانية التفاعلية</div><div class="ph-sub">تحليل بصري لبيانات الأداء</div></div></div>
+  <div class="grid2 mb16">
+    <div class="card"><div class="card-header"><div class="card-title">الإنجاز الشهري</div></div><div class="card-body"><div class="chart-wrap"><canvas id="chart-monthly"></canvas></div></div></div>
+    <div class="card"><div class="card-header"><div class="card-title">توزيع الأنشطة</div></div><div class="card-body"><div class="chart-wrap"><canvas id="chart-pie"></canvas></div></div></div>
+  </div>
+  <div class="card">
+    <div class="card-header"><div class="card-title">مقارنة الإنجاز بالهدف</div></div>
+    <div class="card-body"><div class="chart-wrap" style="height:260px"><canvas id="chart-bar"></canvas></div></div>
+  </div>
+</div>
+
+<!-- ====== USERS ====== -->
+<div id="p-users" class="hidden">
+  <div class="breadcrumb">الرئيسية > <span>إدارة المستخدمين</span></div>
+  <div class="ph"><div><div class="ph-title">👥 إدارة المستخدمين</div><div class="ph-sub">إدارة الحسابات والصلاحيات</div></div><button class="btn btn-primary btn-sm" onclick="openM('m-adduser')">➕ مستخدم جديد</button></div>
+  <div class="search-bar"><input type="text" id="usr-q" placeholder="بحث..." oninput="renderUsers()"><select id="usr-role" onchange="renderUsers()"><option value="">كل الأدوار</option><option value="superadmin">مشرف عام</option><option value="opm">قسم الأداء</option><option value="manager">مدير دائرة</option><option value="user">موظف</option><option value="viewer">عرض فقط</option></select><select id="usr-status" onchange="renderUsers()"><option value="">كل الحالات</option><option value="1">نشط</option><option value="0">معطّل</option></select></div>
+  <div id="users-list"></div>
+</div>
+
+<!-- ====== DEPTS ====== -->
+<div id="p-depts" class="hidden">
+  <div class="breadcrumb">الرئيسية > <span>الدوائر</span></div>
+  <div class="ph"><div><div class="ph-title">🏢 الدوائر والأقسام</div></div><button class="btn btn-primary btn-sm" onclick="openM('m-adddept')">➕ دائرة جديدة</button></div>
+  <div id="depts-list"></div>
+</div>
+
+<!-- ====== PERMS ====== -->
+<div id="p-perms" class="hidden">
+  <div class="breadcrumb">الرئيسية > <span>الصلاحيات</span></div>
+  <div class="ph"><div><div class="ph-title">🔐 مصفوفة الصلاحيات</div></div></div>
+  <div class="card"><div class="card-header"><div class="card-title">توزيع الصلاحيات حسب الأدوار</div></div>
+    <div class="tbl-wrap"><table class="perm-matrix"><thead><tr><th>العملية</th><th><span class="rb rb-s">مشرف عام</span></th><th><span class="rb rb-o">قسم الأداء</span></th><th><span class="rb rb-m">مدير دائرة</span></th><th><span class="rb rb-u">موظف</span></th><th><span class="rb rb-v">عرض فقط</span></th></tr></thead>
+    <tbody>
+      <tr><td>تعبئة استمارة</td><td class="p-yes">✓</td><td class="p-yes">✓</td><td class="p-yes">✓</td><td class="p-yes">✓</td><td class="p-no">✗</td></tr>
+      <tr><td>تعديل (قبل الإرسال)</td><td class="p-yes">✓</td><td class="p-yes">✓</td><td class="p-yes">✓</td><td class="p-yes">✓</td><td class="p-no">✗</td></tr>
+      <tr><td>تعديل (بعد الإرسال)</td><td class="p-yes">✓</td><td class="p-cond">◑</td><td class="p-no">✗</td><td class="p-no">✗</td><td class="p-no">✗</td></tr>
+      <tr><td>اعتماد / رفض</td><td class="p-yes">✓</td><td class="p-yes">✓</td><td class="p-no">✗</td><td class="p-no">✗</td><td class="p-no">✗</td></tr>
+      <tr><td>حذف استمارة</td><td class="p-yes">✓</td><td class="p-no">✗</td><td class="p-no">✗</td><td class="p-no">✗</td><td class="p-no">✗</td></tr>
+      <tr><td>تصفير البيانات</td><td class="p-yes">✓</td><td class="p-no">✗</td><td class="p-no">✗</td><td class="p-no">✗</td><td class="p-no">✗</td></tr>
+      <tr><td>إدارة المستخدمين</td><td class="p-yes">✓</td><td class="p-no">✗</td><td class="p-no">✗</td><td class="p-no">✗</td><td class="p-no">✗</td></tr>
+      <tr><td>النسخ الاحتياطي</td><td class="p-yes">✓</td><td class="p-no">✗</td><td class="p-no">✗</td><td class="p-no">✗</td><td class="p-no">✗</td></tr>
+      <tr><td>عرض التقارير</td><td class="p-yes">✓</td><td class="p-yes">✓</td><td class="p-cond">◑</td><td class="p-no">✗</td><td class="p-yes">✓</td></tr>
+      <tr><td>سجل النشاطات</td><td class="p-yes">✓</td><td class="p-yes">✓</td><td class="p-no">✗</td><td class="p-no">✗</td><td class="p-no">✗</td></tr>
+    </tbody></table></div>
+    <div class="card-body xs muted">✓ كامل &nbsp;|&nbsp; ✗ ممنوع &nbsp;|&nbsp; ◑ محدود (دائرته فقط)</div>
+  </div>
+</div>
+
+<!-- ====== ZERO DATA ====== -->
+<div id="p-zero" class="hidden">
+  <div class="breadcrumb">الرئيسية > <span>تصفير البيانات</span></div>
+  <div class="ph"><div><div class="ph-title">⚠️ تصفير البيانات</div><div class="ph-sub">عملية حساسة تقتصر على المشرف العام</div></div></div>
+  <div id="zero-deny" class="hidden alert a-danger">⛔ ليس لديك صلاحية الوصول لهذه الصفحة</div>
+  <div id="zero-content" class="hidden">
+    <div class="danger-box mb16">
+      <div class="big-icon">⚠️</div>
+      <h3>تحذير أمني عالي المستوى</h3>
+      <p>عمليات التصفير غير قابلة للتراجع إلا عبر النسخة الاحتياطية.<br>يُنصح بإنشاء نسخة احتياطية قبل المتابعة.<br>جميع العمليات مُسجّلة في سجل النشاطات.</p>
+    </div>
+    <div class="grid2">
+      <div class="card">
+        <div class="card-header"><div class="card-title">خيارات التصفير</div></div>
+        <div class="card-body">
+          <div class="f mb12"><label>نوع التصفير</label>
+            <select id="zero-type">
+              <option value="progress">تصفير نسب الإنجاز فقط</option>
+              <option value="dept">تصفير بيانات دائرة محددة</option>
+              <option value="year">تصفير بيانات سنة معينة</option>
+              <option value="all">تصفير جميع البيانات والأنشطة</option>
+            </select>
+          </div>
+          <div class="f mb12" id="zero-dept-wrap" style="display:none"><label>اختر الدائرة</label><select id="zero-dept"><option value="">اختر...</option></select></div>
+          <div class="f mb12" id="zero-year-wrap" style="display:none"><label>السنة</label><select id="zero-year"><option>2025</option><option>2024</option><option>2023</option></select></div>
+          <div class="f mb12"><label><input type="checkbox" id="zero-archive"> أرشفة البيانات قبل التصفير</label></div>
+          <div class="f mb12"><label><input type="checkbox" id="zero-backup-chk"> إنشاء نسخة احتياطية تلقائية</label></div>
+          <button class="btn btn-danger w100" onclick="openZeroConfirm()">⚠️ متابعة إلى التأكيد</button>
         </div>
-        <div style="overflow-x:auto">
-          <table style="width:100%;border-collapse:collapse;font-size:11px">
-            <thead><tr style="background:var(--border)">${['رقم','الدائرة','العنوان','الإنجاز','التنفيذ','الاعتماد','إجراءات'].map(h=>`<th style="padding:8px 10px;text-align:right;font-weight:700;font-size:10px;color:#2563a8">${h}</th>`).join('')}</tr></thead>
-            <tbody>${(formsData.forms||[]).map(formRow).join('')}</tbody>
-          </table>
+      </div>
+      <div class="card">
+        <div class="card-header"><div class="card-title">سجل عمليات التصفير السابقة</div></div>
+        <div class="card-body" id="zero-log"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ====== BACKUP ====== -->
+<div id="p-backup" class="hidden">
+  <div class="breadcrumb">الرئيسية > <span>النسخ الاحتياطي</span></div>
+  <div class="ph"><div><div class="ph-title">💾 النسخ الاحتياطي والاستعادة</div></div>
+    <button class="btn btn-success btn-sm" onclick="createBackup()">➕ نسخة احتياطية الآن</button>
+  </div>
+  <div id="backup-deny" class="hidden alert a-danger">⛔ ليس لديك صلاحية الوصول</div>
+  <div id="backup-content" class="hidden">
+    <div class="grid2 mb16">
+      <div class="card">
+        <div class="card-header"><div class="card-title">إنشاء نسخة احتياطية</div></div>
+        <div class="card-body">
+          <div class="f mb12"><label>نوع النسخة</label><select id="bk-type"><option>نسخة كاملة</option><option>نسخة جزئية (استمارات فقط)</option><option>نسخة المستخدمين</option></select></div>
+          <div class="f mb12"><label>ملاحظة</label><input type="text" placeholder="وصف اختياري للنسخة"></div>
+          <button class="btn btn-success w100" onclick="createBackup()">💾 إنشاء الآن</button>
         </div>
       </div>
-      <div style="background:var(--card-bg);border:1px solid var(--border);border-radius:12px;padding:16px">
-        <div style="font-size:13px;font-weight:700;margin-bottom:14px;color:var(--text)">نسب الإنجاز حسب الدائرة</div>
-        ${(summary.byDept||[]).map(d=>`
-          <div style="margin-bottom:12px">
-            <div style="display:flex;justify-content:space-between;font-size:12px;font-weight:600;margin-bottom:4px;color:var(--text)">
-              <span>${d.dept}</span><span>${d.avg_progress}%</span>
-            </div>
-            <div style="height:9px;background:var(--border);border-radius:5px;overflow:hidden">
-              <div style="height:100%;width:${d.avg_progress}%;background:${d.avg_progress>=70?'#1a7a4a':d.avg_progress>=40?'#c8a84b':'#c0392b'};border-radius:5px;transition:width .4s"></div>
-            </div>
-          </div>`).join('')}
-      </div>`;
-  } catch (e) {
-    mc.innerHTML = `<div style="color:red;padding:20px">خطأ في جلب البيانات: ${e.message}</div>`;
+      <div class="card">
+        <div class="card-header"><div class="card-title">استعادة البيانات</div></div>
+        <div class="card-body">
+          <div class="alert a-warn mb12">⚠️ الاستعادة ستُلغي البيانات الحالية</div>
+          <div class="f mb12"><label>اختر النسخة للاستعادة</label><select id="bk-restore-sel" onchange="updateRestoreOptions()"></select></div>
+          <button class="btn btn-warning w100" onclick="restoreBackup()">🔄 استعادة من النسخة</button>
+        </div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-header"><div class="card-title">النسخ الاحتياطية المتاحة</div></div>
+      <div class="tbl-wrap"><table class="dtbl"><thead><tr><th>رقم</th><th>التاريخ</th><th>النوع</th><th>الحجم</th><th>المُنشئ</th><th>إجراءات</th></tr></thead><tbody id="bk-tbl"></tbody></table></div>
+    </div>
+  </div>
+</div>
+
+<!-- ====== NEW FORM ====== -->
+<div id="p-newform" class="hidden">
+  <div class="breadcrumb">الرئيسية > <span id="nf-breadcrumb">استمارة جديدة</span></div>
+  <div class="ph">
+    <div><div class="ph-title" id="nf-title-ph">➕ استمارة جديدة</div><div class="ph-sub" id="nf-sub-ph">تعبئة استمارة متابعة الخطة السنوية</div></div>
+    <div class="flex gap8">
+      <button class="btn btn-ghost btn-sm" onclick="goPage('forms')">← رجوع</button>
+      <button class="btn btn-outline btn-sm" id="btn-preview" onclick="openPreview()">👁 معاينة</button>
+    </div>
+  </div>
+  <div id="nf-alert-ro" class="alert a-warn hidden">🔒 عرض فقط — لا يمكنك التعديل</div>
+  <div id="nf-alert-ap" class="alert a-success hidden">✅ معتمدة نهائياً — التعديل للمشرف العام فقط</div>
+  <div id="nf-alert-lk" class="alert a-danger hidden">🔐 مُرسلة ومقفلة — لا يمكن التعديل</div>
+  <div class="card" style="border-radius:12px">
+    <div class="form-top">
+      <div class="form-top-logo">أ.م</div>
+      <div>
+        <div style="font-size:15px;font-weight:700">استمارة متابعة وتنفيذ الخطة السنوية</div>
+        <div style="font-size:10px;opacity:0.6">قسم الأداء المؤسسي | OPM-AP-001 | v3.0</div>
+      </div>
+      <div style="margin-right:auto;text-align:left">
+        <div style="font-size:9px;opacity:0.5">رقم الاستمارة</div>
+        <div id="nf-num" style="font-size:13px;font-weight:700;color:var(--accent2)">OPM-2025-____</div>
+      </div>
+    </div>
+
+    <!-- Sec 1 -->
+    <div class="fsec-hdr"><div class="fsec-num">١</div> معلومات الجهة</div>
+    <div class="fsec-body">
+      <div class="form-row">
+        <div class="f"><label><span class="req">*</span> اسم المؤسسة</label><input class="nf-inp" type="text" id="nf-inst" placeholder="الاسم الرسمي"><div class="ferr" id="e-inst">هذا الحقل مطلوب</div></div>
+        <div class="f"><label><span class="req">*</span> الدائرة / القسم</label><input class="nf-inp" type="text" id="nf-dept" placeholder="مثال: دائرة التخطيط"><div class="ferr" id="e-dept">هذا الحقل مطلوب</div></div>
+      </div>
+      <div class="form-row">
+        <div class="f"><label>الشعبة / الوحدة</label><input class="nf-inp" type="text" id="nf-unit" placeholder="اختياري"></div>
+        <div class="f"><label><span class="req">*</span> المسؤول المباشر</label><input class="nf-inp" type="text" id="nf-mgr" placeholder="الاسم الرباعي"><div class="ferr" id="e-mgr">هذا الحقل مطلوب</div></div>
+      </div>
+      <div class="form-row g3">
+        <div class="f"><label><span class="req">*</span> اسم معدّ الاستمارة</label><input class="nf-inp" type="text" id="nf-preparer" placeholder="الاسم الكامل"><div class="ferr" id="e-preparer">مطلوب</div></div>
+        <div class="f"><label><span class="req">*</span> المنصب الوظيفي</label><input class="nf-inp" type="text" id="nf-pos" placeholder="المسمى الرسمي"><div class="ferr" id="e-pos">مطلوب</div></div>
+        <div class="f"><label><span class="req">*</span> التاريخ</label><input class="nf-inp" type="date" id="nf-date"><div class="ferr" id="e-date">مطلوب</div></div>
+      </div>
+      <div class="form-row">
+        <div class="f"><label><span class="req">*</span> الهاتف</label><input class="nf-inp" type="tel" id="nf-phone" placeholder="+964 XXX XXX XXXX"><div class="ferr" id="e-phone">مطلوب</div></div>
+        <div class="f"><label><span class="req">*</span> البريد الإلكتروني</label><input class="nf-inp" type="email" id="nf-email" placeholder="user@institution.gov.iq"><div class="ferr" id="e-email">بريد غير صحيح</div></div>
+      </div>
+    </div>
+
+    <!-- Sec 2 -->
+    <div class="fsec-hdr"><div class="fsec-num">٢</div> معلومات الخطة</div>
+    <div class="fsec-body">
+      <div class="form-row g1"><div class="f"><label><span class="req">*</span> عنوان الخطة / البرنامج</label><input class="nf-inp" type="text" id="nf-plan-title" placeholder="العنوان الرسمي الكامل"><div class="ferr" id="e-plan-title">مطلوب</div></div></div>
+      <div class="form-row">
+        <div class="f"><label><span class="req">*</span> الهدف الاستراتيجي</label><input class="nf-inp" type="text" id="nf-goal" placeholder="عنوان الهدف"></div>
+        <div class="f"><label>رقم الهدف</label><input class="nf-inp" type="text" id="nf-goal-num" placeholder="مثال: الهدف 3 / المحور الثاني"></div>
+      </div>
+      <div class="form-row g1"><div class="f"><label>وصف مختصر</label><textarea class="nf-inp" id="nf-desc" placeholder="وصف موجز للخطة..."></textarea></div></div>
+      <div class="form-row g3">
+        <div class="f"><label><span class="req">*</span> السنة المالية</label><select class="nf-inp" id="nf-year"><option>2025</option><option>2024</option><option>2026</option></select></div>
+        <div class="f"><label><span class="req">*</span> تاريخ البدء</label><input class="nf-inp" type="date" id="nf-start"></div>
+        <div class="f"><label><span class="req">*</span> تاريخ الانتهاء</label><input class="nf-inp" type="date" id="nf-end"></div>
+      </div>
+    </div>
+
+    <!-- Sec 3 -->
+    <div class="fsec-hdr"><div class="fsec-num">٣</div> الأنشطة والمشاريع</div>
+    <div class="act-wrap">
+      <table class="act-tbl" id="act-tbl">
+        <thead><tr>
+          <th>ت</th><th style="min-width:120px">النشاط</th><th style="min-width:140px">الوصف</th><th style="min-width:100px">الهدف</th>
+          <th style="min-width:110px">مؤشرات الأداء</th><th style="min-width:60px">الإنجاز%</th>
+          <th>البدء</th><th>الانتهاء</th><th style="min-width:100px">الجهة المسؤولة</th><th style="min-width:90px">الجهات الساندة</th>
+          <th style="min-width:80px">الكلفة</th><th style="min-width:90px">التمويل</th>
+          <th style="min-width:110px">المخرجات</th><th style="min-width:100px">المخاطر</th><th style="min-width:100px">المعوقات</th><th style="min-width:100px">الحلول</th><th>حذف</th>
+        </tr></thead>
+        <tbody id="act-body"></tbody>
+      </table>
+    </div>
+    <button class="add-row-btn" id="add-row-btn" onclick="addRow()">➕ إضافة نشاط</button>
+
+    <!-- Sec 4 -->
+    <div class="fsec-hdr"><div class="fsec-num">٤</div> المتابعة والتقييم</div>
+    <div class="track-grid">
+      <div class="f">
+        <label><span class="req">*</span> نسبة الإنجاز الكلية</label>
+        <input type="range" min="0" max="100" value="0" id="prog-in" oninput="updProg(this.value)">
+        <div class="prog-big"><div class="prog-big-fill" id="prog-inner" style="width:0%;background:var(--blue2)"></div></div>
+        <div style="text-align:center;font-size:12px;font-weight:700;color:var(--blue2)" id="prog-lbl">0%</div>
+      </div>
+      <div class="f">
+        <label><span class="req">*</span> حالة التنفيذ</label>
+        <div class="radios">
+          <label><input type="radio" name="exec-s" value="لم يبدأ"> لم يبدأ</label>
+          <label><input type="radio" name="exec-s" value="قيد التنفيذ" checked> قيد التنفيذ</label>
+          <label><input type="radio" name="exec-s" value="مكتمل"> مكتمل</label>
+          <label><input type="radio" name="exec-s" value="متوقف"> متوقف</label>
+        </div>
+      </div>
+      <div class="f"><label>أسباب التأخير</label><textarea class="nf-inp" placeholder="اذكر أسباب التأخير..."></textarea></div>
+      <div class="f"><label>الإجراءات التصحيحية</label><textarea class="nf-inp" placeholder="الخطوات المتخذة..."></textarea></div>
+      <div class="f"><label>تاريخ آخر تحديث</label><input type="date" class="nf-inp"></div>
+      <div class="f"><label id="opm-lbl">ملاحظات قسم الأداء المؤسسي 🔵</label><textarea id="opm-notes" class="nf-inp" placeholder="للقسم فقط..." style="background:#fff9e8;border-color:#d4a017"></textarea></div>
+    </div>
+
+    <!-- Sec 5 -->
+    <div class="fsec-hdr"><div class="fsec-num">٥</div> المرفقات</div>
+    <div class="fsec-body">
+      <div class="form-row g3">
+        <div class="f"><label>نوع المرفق</label><select class="nf-inp"><option value="">اختر...</option><option>خطة عمل</option><option>موافقة رسمية</option><option>تقرير أداء</option><option>صور وتوثيق</option></select></div>
+        <div class="f"><label>وصف المرفق</label><input type="text" class="nf-inp" placeholder="وصف موجز"></div>
+        <div class="f"><label>رفع الملف</label><input type="file" class="nf-inp" multiple id="nf-files" style="padding:4px"></div>
+      </div>
+      <div id="files-preview" style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap"></div>
+    </div>
+
+    <!-- Sec 6 -->
+    <div class="fsec-hdr"><div class="fsec-num">٦</div> الاعتمادات والتواقيع</div>
+    <div class="sign-grid">
+      <div class="sign-box"><div class="sign-box-title">معدّ الاستمارة</div><input type="text" class="nf-inp" placeholder="الاسم" style="border:none;border-bottom:1px solid var(--border);border-radius:0;padding:4px;margin-bottom:8px"><div class="sign-line"></div><div class="sign-lbl">التوقيع</div><input type="date" class="nf-inp" style="margin-top:6px;font-size:10px"></div>
+      <div class="sign-box"><div class="sign-box-title">مدير القسم</div><input type="text" class="nf-inp" placeholder="الاسم" style="border:none;border-bottom:1px solid var(--border);border-radius:0;padding:4px;margin-bottom:8px"><div class="sign-line"></div><div class="sign-lbl">التوقيع</div><input type="date" class="nf-inp" style="margin-top:6px;font-size:10px"></div>
+      <div class="sign-box"><div class="sign-box-title">قسم الأداء المؤسسي</div><input type="text" class="nf-inp" placeholder="الاسم" style="border:none;border-bottom:1px solid var(--border);border-radius:0;padding:4px;margin-bottom:8px"><div class="sign-line"></div><div class="sign-lbl">التوقيع</div><input type="date" class="nf-inp" style="margin-top:6px;font-size:10px"></div>
+      <div class="sign-box"><div class="sign-box-title">ختم الدائرة الرسمي</div><div style="height:50px"></div><div style="width:60px;height:60px;border-radius:50%;border:2px dashed var(--border);display:flex;align-items:center;justify-content:center;margin:0 auto;font-size:9px;color:var(--gray)">الختم</div></div>
+    </div>
+
+    <div class="form-actions">
+      <div class="flex gap8 flex-wrap" id="nf-btns">
+        <button class="btn btn-primary" id="btn-submit" onclick="submitForm()">📤 رفع الاستمارة</button>
+        <button class="btn btn-ghost btn-sm" id="btn-draft" onclick="saveDraft()">💾 حفظ مسودة</button>
+        <button class="btn btn-outline btn-sm" onclick="openPreview()">👁 معاينة</button>
+        <button class="btn btn-ghost btn-sm" onclick="exportFormPDF()">📄 تصدير PDF</button>
+        <button class="btn btn-ghost btn-sm" onclick="window.print()">🖨 طباعة</button>
+        <button class="btn btn-warning btn-sm hidden" id="btn-reopen" onclick="reopenForm()">🔓 إعادة فتح</button>
+        <button class="btn btn-danger btn-sm hidden" id="btn-del-form" onclick="deleteForm()">🗑 حذف</button>
+      </div>
+      <div class="xs muted">🔒 محمي — البيانات مشفّرة</div>
+    </div>
+  </div>
+</div>
+
+    </div><!-- /main -->
+  </div><!-- /app-layout -->
+</div><!-- /app -->
+
+<!-- ==================== MODALS ==================== -->
+
+<!-- Audit Log -->
+<div class="modal-overlay" id="m-audit">
+  <div class="modal modal-lg">
+    <div class="modal-header"><div class="modal-title">📋 سجل النشاطات والتعديلات</div><button class="modal-close" onclick="closeM('m-audit')">✕</button></div>
+    <div class="modal-body">
+      <div class="search-bar mb12">
+        <input type="text" id="audit-q" placeholder="بحث في السجل..." oninput="renderAudit()">
+        <select id="audit-type" onchange="renderAudit()"><option value="">كل العمليات</option><option>إنشاء</option><option>تعديل</option><option>اعتماد</option><option>رفض</option><option>حذف</option><option>دخول</option><option>خروج</option><option>تصفير</option><option>نسخ احتياطي</option></select>
+      </div>
+      <div id="audit-body"></div>
+    </div>
+    <div class="modal-footer"><button class="btn btn-ghost btn-sm" onclick="closeM('m-audit')">إغلاق</button><button class="btn btn-outline btn-sm" onclick="exportAuditLog()">📥 تصدير CSV</button></div>
+  </div>
+</div>
+
+<!-- Notifications -->
+<div class="modal-overlay" id="m-notif">
+  <div class="modal" style="max-width:420px">
+    <div class="modal-header"><div class="modal-title">🔔 الإشعارات</div><button class="modal-close" onclick="closeM('m-notif')">✕</button></div>
+    <div class="modal-body" id="notif-body"></div>
+    <div class="modal-footer"><button class="btn btn-ghost btn-sm" onclick="closeM('m-notif')">إغلاق</button></div>
+  </div>
+</div>
+
+<!-- Approve -->
+<div class="modal-overlay" id="m-approve">
+  <div class="modal">
+    <div class="modal-header"><div class="modal-title" id="m-apv-title">اعتماد / رفض</div><button class="modal-close" onclick="closeM('m-approve')">✕</button></div>
+    <div class="modal-body">
+      <div class="f"><label>ملاحظات</label><textarea id="apv-notes" placeholder="ملاحظات الاعتماد أو الرفض..."></textarea></div>
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-success btn-sm" onclick="doApprove(true)">✓ اعتماد</button>
+      <button class="btn btn-danger btn-sm" onclick="doApprove(false)">✗ رفض</button>
+      <button class="btn btn-ghost btn-sm" onclick="closeM('m-approve')">إلغاء</button>
+    </div>
+  </div>
+</div>
+
+<!-- Add User -->
+<div class="modal-overlay" id="m-adduser">
+  <div class="modal">
+    <div class="modal-header"><div class="modal-title">➕ إضافة مستخدم جديد</div><button class="modal-close" onclick="closeM('m-adduser')">✕</button></div>
+    <div class="modal-body">
+      <div class="form-row">
+        <div class="f"><label><span class="req">*</span> اسم المستخدم</label><input type="text" class="inp" id="nu-user" placeholder="username (إنجليزي)"></div>
+        <div class="f"><label><span class="req">*</span> كلمة المرور</label><div class="pw-wrap"><input type="password" class="inp" id="nu-pass" placeholder="8 أحرف على الأقل"><button class="pw-eye" onclick="togglePw('nu-pass',this)" type="button">👁</button></div></div>
+      </div>
+      <div class="form-row">
+        <div class="f"><label><span class="req">*</span> الاسم الكامل</label><input type="text" class="inp" id="nu-name" placeholder="الاسم الرباعي"></div>
+        <div class="f"><label><span class="req">*</span> الدور الوظيفي</label>
+          <select class="inp" id="nu-role">
+            <option value="">اختر...</option>
+            <option value="superadmin">مشرف عام</option><option value="opm">قسم الأداء المؤسسي</option>
+            <option value="manager">مدير دائرة</option><option value="user">موظف دائرة</option><option value="viewer">عرض فقط</option>
+          </select>
+        </div>
+      </div>
+      <div class="form-row">
+        <div class="f"><label><span class="req">*</span> الدائرة</label><select class="inp" id="nu-dept"><option value="">اختر...</option></select></div>
+        <div class="f"><label>البريد الإلكتروني</label><input type="email" class="inp" id="nu-email" placeholder="user@institution.gov.iq"></div>
+      </div>
+      <div class="f mb12"><label>رقم الهاتف</label><input type="tel" class="inp" id="nu-phone" placeholder="+964 XXX"></div>
+      <div class="alert a-info xs">🔐 كلمة المرور ستُحفظ مشفّرة باستخدام bcrypt hashing</div>
+    </div>
+    <div class="modal-footer"><button class="btn btn-success btn-sm" onclick="addUser()">✓ إضافة</button><button class="btn btn-ghost btn-sm" onclick="closeM('m-adduser')">إلغاء</button></div>
+  </div>
+</div>
+
+<!-- Edit User -->
+<div class="modal-overlay" id="m-edituser">
+  <div class="modal">
+    <div class="modal-header"><div class="modal-title">✏️ تعديل بيانات المستخدم</div><button class="modal-close" onclick="closeM('m-edituser')">✕</button></div>
+    <div class="modal-body">
+      <input type="hidden" id="eu-id">
+      <div class="form-row">
+        <div class="f"><label>الاسم الكامل</label><input type="text" class="inp" id="eu-name"></div>
+        <div class="f"><label>الدور الوظيفي</label><select class="inp" id="eu-role"><option value="superadmin">مشرف عام</option><option value="opm">قسم الأداء</option><option value="manager">مدير دائرة</option><option value="user">موظف</option><option value="viewer">عرض فقط</option></select></div>
+      </div>
+      <div class="form-row">
+        <div class="f"><label>الدائرة</label><select class="inp" id="eu-dept"><option value="">اختر...</option></select></div>
+        <div class="f"><label>البريد</label><input type="email" class="inp" id="eu-email"></div>
+      </div>
+      <div class="f mb12"><label>إعادة تعيين كلمة المرور</label><div class="pw-wrap"><input type="password" class="inp" id="eu-pass" placeholder="اتركه فارغاً إن لم تغيّره"><button class="pw-eye" onclick="togglePw('eu-pass',this)" type="button">👁</button></div></div>
+    </div>
+    <div class="modal-footer"><button class="btn btn-primary btn-sm" onclick="saveEditUser()">✓ حفظ التعديلات</button><button class="btn btn-ghost btn-sm" onclick="closeM('m-edituser')">إلغاء</button></div>
+  </div>
+</div>
+
+<!-- Add Dept -->
+<div class="modal-overlay" id="m-adddept">
+  <div class="modal">
+    <div class="modal-header"><div class="modal-title">➕ دائرة جديدة</div><button class="modal-close" onclick="closeM('m-adddept')">✕</button></div>
+    <div class="modal-body">
+      <div class="form-row g1"><div class="f"><label><span class="req">*</span> اسم الدائرة</label><input type="text" class="inp" id="nd-name" placeholder="الاسم الرسمي الكامل"></div></div>
+      <div class="form-row"><div class="f"><label>المدير المسؤول</label><input type="text" class="inp" id="nd-mgr" placeholder="الاسم"></div><div class="f"><label>رمز الدائرة</label><input type="text" class="inp" id="nd-code" placeholder="PLAN / HR / IT"></div></div>
+    </div>
+    <div class="modal-footer"><button class="btn btn-success btn-sm" onclick="addDept()">✓ إضافة</button><button class="btn btn-ghost btn-sm" onclick="closeM('m-adddept')">إلغاء</button></div>
+  </div>
+</div>
+
+<!-- Zero Confirm -->
+<div class="modal-overlay" id="m-zero">
+  <div class="modal">
+    <div class="modal-header" style="background:var(--red)"><div class="modal-title">⚠️ تأكيد التصفير — عملية لا يمكن التراجع عنها</div><button class="modal-close" onclick="closeM('m-zero')">✕</button></div>
+    <div class="modal-body">
+      <div class="danger-box">
+        <div class="big-icon">🚨</div>
+        <h3>تحذير نهائي</h3>
+        <p id="zero-confirm-msg">سيتم تنفيذ عملية التصفير. هذه العملية غير قابلة للتراجع.<br>يُرجى التأكد قبل المتابعة.</p>
+      </div>
+      <div class="f mb12">
+        <label class="confirm-type">للتأكيد، اكتب: <strong style="color:var(--red)">تأكيد التصفير</strong></label>
+        <input type="text" class="inp" id="zero-confirm-inp" placeholder="اكتب النص أعلاه للتأكيد">
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-danger btn-sm" onclick="executeZero()">⚠️ تنفيذ التصفير</button>
+      <button class="btn btn-ghost btn-sm" onclick="closeM('m-zero')">إلغاء</button>
+    </div>
+  </div>
+</div>
+
+<!-- Preview -->
+<div class="modal-overlay" id="m-preview">
+  <div class="modal modal-lg">
+    <div class="modal-header"><div class="modal-title">👁 معاينة الاستمارة</div><button class="modal-close" onclick="closeM('m-preview')">✕</button></div>
+    <div class="modal-body"><div id="preview-content"></div></div>
+    <div class="modal-footer">
+      <button class="btn btn-danger btn-sm" onclick="exportFormPDF()">📄 تصدير PDF</button>
+      <button class="btn btn-ghost btn-sm" onclick="window.print()">🖨 طباعة</button>
+      <button class="btn btn-ghost btn-sm" onclick="closeM('m-preview')">إغلاق</button>
+    </div>
+  </div>
+</div>
+
+<!-- Toast -->
+<div class="toast" id="toast"></div>
+
+<script>
+// ===================== DATA =====================
+var USERS = {
+  'superadmin':{pass:hash('admin123'),role:'superadmin',fullname:'محمد العبيدي',dept:'قسم الأداء المؤسسي',email:'admin@opm.gov.iq',phone:'+964 771 000 0001',active:1,avatar:'م.ع'},
+  'opm_user':{pass:hash('opm123'),role:'opm',fullname:'سارة الجبوري',dept:'قسم الأداء المؤسسي',email:'sara@opm.gov.iq',phone:'+964 771 000 0002',active:1,avatar:'س.ج'},
+  'dept_mgr':{pass:hash('mgr123'),role:'manager',fullname:'أحمد الراشدي',dept:'دائرة التخطيط والمتابعة',email:'ahmed@opm.gov.iq',phone:'+964 771 000 0003',active:1,avatar:'أ.ر'},
+  'dept_user':{pass:hash('user123'),role:'user',fullname:'زينب كاظم',dept:'دائرة الموارد البشرية',email:'zainab@opm.gov.iq',phone:'',active:1,avatar:'ز.ك'},
+  'viewer':{pass:hash('view123'),role:'viewer',fullname:'علي حسن',dept:'دائرة الشؤون المالية',email:'ali@opm.gov.iq',phone:'',active:1,avatar:'ع.ح'}
+};
+var DEPTS=[
+  {name:'دائرة التخطيط والمتابعة',code:'PLAN',mgr:'أحمد الراشدي'},
+  {name:'دائرة الموارد البشرية',code:'HR',mgr:'زينب كاظم'},
+  {name:'دائرة تقنية المعلومات',code:'IT',mgr:'كرار علي'},
+  {name:'دائرة الشؤون المالية',code:'FIN',mgr:'علي حسن'},
+  {name:'قسم الأداء المؤسسي',code:'OPM',mgr:'سارة الجبوري'}
+];
+var FORMS=[
+  {id:'OPM-2025-001',inst:'الوزارة',dept:'دائرة التخطيط والمتابعة',title:'برنامج تطوير الكفاءات الإدارية',preparer:'أحمد الراشدي',date:'2025-03-01',prog:75,execStatus:'قيد التنفيذ',approveStatus:'معتمد',owner:'dept_mgr'},
+  {id:'OPM-2025-002',inst:'الوزارة',dept:'دائرة الموارد البشرية',title:'مشروع إعادة هيكلة الموارد البشرية',preparer:'زينب كاظم',date:'2025-02-15',prog:100,execStatus:'مكتمل',approveStatus:'معتمد',owner:'dept_user'},
+  {id:'OPM-2025-003',inst:'الوزارة',dept:'دائرة تقنية المعلومات',title:'رقمنة الخدمات الإدارية - المرحلة الثانية',preparer:'كرار علي',date:'2025-04-10',prog:40,execStatus:'قيد التنفيذ',approveStatus:'معلق',owner:'dept_mgr'},
+  {id:'OPM-2025-004',inst:'الوزارة',dept:'دائرة الشؤون المالية',title:'مشروع ترشيد الإنفاق المؤسسي',preparer:'علي حسن',date:'2025-01-20',prog:0,execStatus:'متوقف',approveStatus:'مرفوض',owner:'dept_user'},
+  {id:'OPM-2025-005',inst:'الوزارة',dept:'دائرة التخطيط والمتابعة',title:'خطة تطوير البنية التحتية الرقمية',preparer:'أحمد الراشدي',date:'2025-05-01',prog:15,execStatus:'لم يبدأ',approveStatus:'معلق',owner:'dept_mgr'}
+];
+var BACKUPS=[];
+var AUDIT=[];
+var ZERO_LOG=[];
+var NOTIFS=[
+  {msg:'استمارة OPM-2025-003 تنتظر الاعتماد',time:'2025-05-20',read:false},
+  {msg:'تم رفض استمارة OPM-2025-004',time:'2025-05-19',read:false}
+];
+
+var CU=null; // current user
+var pendingApv=null;
+var editingFormId=null;
+var rowCount=0;
+var loginAttempts=0;
+var chartsInit={};
+var darkMode=false;
+
+// ===================== HASH (simulated bcrypt) =====================
+function hash(pw){
+  var s=0;for(var i=0;i<pw.length;i++)s=((s<<5)-s)+pw.charCodeAt(i)|0;
+  return'$bcrypt$'+Math.abs(s).toString(16)+'$'+btoa(pw).replace(/=/g,'');
+}
+function verifyHash(pw,h){return hash(pw)===h;}
+
+// ===================== IP SIMULATION =====================
+function getIP(){return'192.168.1.'+Math.floor(Math.random()*254+1);}
+
+// ===================== AUTH =====================
+function fill(u,p){document.getElementById('lu').value=u;document.getElementById('lp').value=p;}
+function togglePw(id,btn){var el=document.getElementById(id);el.type=el.type==='password'?'text':'password';btn.textContent=el.type==='password'?'👁':'🙈';}
+function toggleForgot(e){e.preventDefault();var b=document.getElementById('fgt-box');b.style.display=b.style.display==='block'?'none':'block';}
+function resetPasswordRequest(){
+  var u=document.getElementById('fgt-user').value.trim();
+  if(!u||!USERS[u]){toast('⚠️ اسم المستخدم غير موجود','warn');return;}
+  logAudit('—','—','طلب إعادة كلمة المرور','le-reset','طلب إعادة تعيين كلمة مرور المستخدم: '+u,getIP());
+  toast('📧 تم إرسال رابط الاستعادة إلى البريد الإلكتروني المسجّل','success');
+}
+
+function doLogin(){
+  var u=document.getElementById('lu').value.trim();
+  var p=document.getElementById('lp').value;
+  var errEl=document.getElementById('lerr');
+  var attEl=document.getElementById('attempts-bar');
+  var btn=document.getElementById('login-btn');
+  if(!u||!p){showErr('يُرجى ملء جميع الحقول');return;}
+  if(loginAttempts>=5){showErr('تم تجاوز عدد المحاولات المسموح بها. حاول بعد 15 دقيقة');btn.disabled=true;setTimeout(function(){loginAttempts=0;btn.disabled=false;attEl.style.display='none';},900000);return;}
+  var ud=USERS[u];
+  if(!ud||!verifyHash(p,ud.pass)){
+    loginAttempts++;
+    var rem=5-loginAttempts;
+    showErr('بيانات الدخول غير صحيحة');
+    if(loginAttempts>=2){attEl.style.display='block';attEl.textContent='تحذير: محاولة '+loginAttempts+'/5. متبقي '+rem+' محاولة قبل القفل.';}
+    logAudit(u||'مجهول','—','محاولة دخول فاشلة','le-login','اسم المستخدم: '+u,getIP());
+    return;
   }
-});
-
-function statCard(ico, val, lbl, color) {
-  return `<div style="background:var(--card-bg);border:1px solid var(--border);border-radius:10px;padding:14px;border-top:3px solid ${color}">
-    <div style="font-size:20px;margin-bottom:8px">${ico}</div>
-    <div style="font-size:24px;font-weight:900;color:var(--text)">${val}</div>
-    <div style="font-size:10px;color:var(--gray);margin-top:2px">${lbl}</div>
-  </div>`;
+  if(!ud.active){showErr('هذا الحساب مُعطّل. تواصل مع المشرف العام');return;}
+  loginAttempts=0;attEl.style.display='none';errEl.style.display='none';
+  CU={username:u,...ud};
+  if(document.getElementById('remember-me').checked){try{sessionStorage.setItem('opm_user',u);}catch(e){}}
+  logAudit(CU.fullname,CU.role,'دخول','le-login','تسجيل دخول ناجح',getIP());
+  document.getElementById('login-page').style.display='none';
+  document.getElementById('app-page').classList.remove('hidden');
+  initApp();
+}
+function showErr(m){var e=document.getElementById('lerr');e.style.display='block';document.getElementById('lerr-msg').textContent=m;}
+function doLogout(){
+  logAudit(CU.fullname,CU.role,'خروج','le-login','تسجيل خروج',getIP());
+  CU=null;editingFormId=null;
+  try{sessionStorage.removeItem('opm_user');}catch(e){}
+  document.getElementById('app-page').classList.add('hidden');
+  document.getElementById('login-page').style.display='flex';
+  document.getElementById('lu').value='';document.getElementById('lp').value='';
 }
 
-function formRow(f) {
-  const execColors = {'مكتمل':'#e8f8ee:#1a7a4a','قيد التنفيذ':'#e8f0f9:#2563a8','لم يبدأ':'#f1efe8:#6b7a8d','متوقف':'#fdf3f3:#c0392b'};
-  const apvColors  = {'معتمد':'#e8f8ee:#1a7a4a','مرفوض':'#fdf3f3:#c0392b','معلق':'#fef3e8:#d4700a','مسودة':'#f1efe8:#6b7a8d'};
-  const [ebg,ec] = (execColors[f.exec_status]||'#f1efe8:#6b7a8d').split(':');
-  const [abg,ac] = (apvColors[f.approve_status]||'#f1efe8:#6b7a8d').split(':');
-  return `<tr style="border-bottom:.5px solid var(--border)">
-    <td style="padding:8px 10px;color:var(--text)"><strong>${f.form_number}</strong></td>
-    <td style="padding:8px 10px;color:var(--text)">${f.dept_name||'—'}</td>
-    <td style="padding:8px 10px;color:var(--text)">${f.plan_title}</td>
-    <td style="padding:8px 10px"><div style="display:flex;align-items:center;gap:4px"><div style="width:60px;height:6px;background:var(--border);border-radius:3px;overflow:hidden"><div style="height:100%;width:${f.progress}%;background:#2563a8;border-radius:3px"></div></div><span style="font-size:10px;color:var(--text)">${f.progress}%</span></div></td>
-    <td style="padding:8px 10px"><span style="padding:2px 8px;border-radius:12px;font-size:10px;font-weight:700;background:${ebg};color:${ec}">${f.exec_status}</span></td>
-    <td style="padding:8px 10px"><span style="padding:2px 8px;border-radius:12px;font-size:10px;font-weight:700;background:${abg};color:${ac}">${f.approve_status}</span></td>
-    <td style="padding:8px 10px"><button onclick="Router.navigate('viewform',{id:${f.id}})" style="background:var(--card-bg);color:#2563a8;border:1.5px solid #2563a8;padding:3px 8px;border-radius:5px;cursor:pointer;font-size:10px;font-family:Cairo,sans-serif">عرض</button></td>
-  </tr>`;
+// ===================== INIT =====================
+function initApp(){
+  // topbar
+  document.getElementById('uc-name').textContent=CU.fullname;
+  var rb=document.getElementById('uc-rb');
+  var rl={'superadmin':'مشرف عام','opm':'قسم الأداء','manager':'مدير دائرة','user':'موظف','viewer':'عرض فقط'};
+  var rc={'superadmin':'rb-s','opm':'rb-o','manager':'rb-m','user':'rb-u','viewer':'rb-v'};
+  var uc={'superadmin':'ua-s','opm':'ua-o','manager':'ua-m','user':'ua-u','viewer':'ua-v'};
+  rb.textContent=rl[CU.role];rb.className='rb '+rc[CU.role];
+  var ua=document.getElementById('ua-el');ua.textContent=CU.avatar;ua.className='ua '+uc[CU.role];
+  document.getElementById('today-lbl').textContent='الخميس '+new Date().toLocaleDateString('ar-IQ');
+  // nav visibility
+  var isSup=(CU.role==='superadmin'),isOPM=(CU.role==='opm'||isSup),canWrite=(CU.role!=='viewer');
+  document.getElementById('admin-nav').style.display=isSup?'':'none';
+  document.getElementById('nav-nf').style.display=canWrite?'':'none';
+  document.getElementById('nav-apv').style.display=isOPM?'':'none';
+  // role alert
+  var msgs={superadmin:'👑 مشرف عام — جميع الصلاحيات',opm:'🔵 قسم الأداء المؤسسي — اعتماد وتقارير',manager:'🟢 مدير دائرة — تعبئة وإرسال',user:'🔷 موظف دائرة — تعبئة فقط',viewer:'👁 عرض فقط — لا يمكن التعديل'};
+  var mtype={superadmin:'a-warn',opm:'a-info',manager:'a-success',user:'a-info',viewer:'a-danger'};
+  document.getElementById('role-alert').textContent=msgs[CU.role];
+  document.getElementById('role-alert').className='alert '+mtype[CU.role]+' mb16';
+  // populate dept selects
+  populateDeptSelects();
+  updateBadges();
+  goPage('dashboard');
 }
 
-// ── Page stubs (expand per route) ──────────────────────────
-['forms','approve','reports','charts','users','depts','perms','zero','backup','audit','newform','viewform'].forEach(page => {
-  Router.register(page, async (params) => {
-    document.getElementById('main-content').innerHTML = `
-      <div style="padding:40px;text-align:center;color:var(--gray)">
-        <div style="font-size:40px;margin-bottom:12px">🔧</div>
-        <div style="font-size:16px;font-weight:700;margin-bottom:6px;color:var(--text)">صفحة: ${page}</div>
-        <div style="font-size:12px">استدعاء API: /api/${page} — متصل بالخادم</div>
-      </div>`;
-    // Each page calls its API endpoint and renders dynamically
-    // Full implementation in server/routes/*.js
+function populateDeptSelects(){
+  ['sf-dept','nu-dept','eu-dept','rp-dept','zero-dept'].forEach(function(id){
+    var s=document.getElementById(id);if(!s)return;
+    var was=s.value;
+    while(s.options.length>1)s.remove(1);
+    DEPTS.forEach(function(d){var o=new Option(d.name,d.name);s.add(o);});
+    if(was)s.value=was;
   });
+}
+
+// ===================== PAGE ROUTING =====================
+var PAGES=['dashboard','forms','approve','reports','charts','users','depts','perms','zero','backup','newform'];
+function goPage(p){
+  PAGES.forEach(function(x){var el=document.getElementById('p-'+x);if(el)el.classList.add('hidden');});
+  document.querySelectorAll('.nav-item').forEach(function(x){x.classList.remove('active');});
+  var pg=document.getElementById('p-'+p);if(pg)pg.classList.remove('hidden');
+  // activate nav
+  document.querySelectorAll('.nav-item').forEach(function(ni){
+    var t=ni.textContent.trim();
+    var map={dashboard:'لوحة التحكم',forms:'الاستمارات',approve:'الاعتماد',reports:'التقارير',charts:'الرسوم البيانية',users:'المستخدمون',depts:'الدوائر',perms:'الصلاحيات',zero:'تصفير البيانات',backup:'النسخ الاحتياطي',newform:'استمارة جديدة'};
+    if(map[p]&&t.includes(map[p]))ni.classList.add('active');
+  });
+  if(p==='dashboard')initDashboard();
+  else if(p==='forms'){fillDeptFilter();renderForms();}
+  else if(p==='approve')initApprove();
+  else if(p==='reports'){fillDeptFilter();renderReports();}
+  else if(p==='charts')initCharts();
+  else if(p==='users')renderUsers();
+  else if(p==='depts')renderDepts();
+  else if(p==='zero')initZero();
+  else if(p==='backup')initBackup();
+  else if(p==='newform')initNewForm();
+}
+
+// ===================== DASHBOARD =====================
+function initDashboard(){
+  var s=FORMS;
+  var done=s.filter(function(f){return f.execStatus==='مكتمل'}).length;
+  var apv=s.filter(function(f){return f.approveStatus==='معتمد'}).length;
+  var pend=s.filter(function(f){return f.approveStatus==='معلق'}).length;
+  var avgP=Math.round(s.reduce(function(a,b){return a+b.prog;},0)/s.length);
+  document.getElementById('dash-stats').innerHTML=
+    stat('s1','📋',s.length,'إجمالي الاستمارات','▲ 2 هذا الشهر','tu')+
+    stat('s2','📈',avgP+'%','متوسط الإنجاز','▲ +6%','tu')+
+    stat('s3','✅',done,'مكتملة','في الموعد','tu')+
+    stat('s4','🕐',pend,'بانتظار الاعتماد','تحتاج متابعة','td')+
+    stat('s5','🏛️',DEPTS.length,'الدوائر','نشطة','tu')+
+    stat('s6','👥',Object.keys(USERS).length,'المستخدمون','نشطون','tu');
+  // table
+  var tb=document.getElementById('dash-tbl');tb.innerHTML='';
+  FORMS.slice(0,5).forEach(function(f){tb.innerHTML+=formRow(f,true);});
+  // charts
+  setTimeout(function(){drawDeptChart();drawStatusChart();},100);
+}
+function stat(cls,ico,num,lbl,trend,tc){
+  return '<div class="stat '+cls+'"><div class="stat-ico">'+ico+'</div><div class="stat-num">'+num+'</div><div class="stat-lbl">'+lbl+'</div><div class="stat-trend '+tc+'">'+trend+'</div></div>';
+}
+
+// ===================== CHARTS =====================
+function drawDeptChart(){
+  var ctx=document.getElementById('chart-dept');if(!ctx)return;
+  var depts=DEPTS.slice(0,4).map(function(d){return d.name.split('دائرة ')[1]||d.name;});
+  var data=[82,95,40,12];
+  if(chartsInit['dept']){chartsInit['dept'].destroy();}
+  chartsInit['dept']=new Chart(ctx,{type:'bar',data:{labels:depts,datasets:[{label:'الإنجاز%',data:data,backgroundColor:['#2563a8','#1a7a4a','#d4700a','#c0392b'],borderRadius:6}]},options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false}},scales:{y:{beginAtZero:true,max:100}}}});
+}
+function drawStatusChart(){
+  var ctx=document.getElementById('chart-status');if(!ctx)return;
+  var s=FORMS;
+  var vals=[s.filter(function(f){return f.execStatus==='مكتمل'}).length,s.filter(function(f){return f.execStatus==='قيد التنفيذ'}).length,s.filter(function(f){return f.execStatus==='لم يبدأ'}).length,s.filter(function(f){return f.execStatus==='متوقف'}).length];
+  if(chartsInit['status']){chartsInit['status'].destroy();}
+  chartsInit['status']=new Chart(ctx,{type:'doughnut',data:{labels:['مكتمل','قيد التنفيذ','لم يبدأ','متوقف'],datasets:[{data:vals,backgroundColor:['#1a7a4a','#2563a8','#6b7a8d','#c0392b'],borderWidth:2}]},options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{position:'bottom',labels:{font:{family:'Cairo',size:11}}}}}});
+}
+function initCharts(){
+  setTimeout(function(){
+    drawMonthlyChart();drawPieChart();drawBarChart();
+  },100);
+}
+function drawMonthlyChart(){
+  var ctx=document.getElementById('chart-monthly');if(!ctx)return;
+  if(chartsInit['monthly']){chartsInit['monthly'].destroy();}
+  chartsInit['monthly']=new Chart(ctx,{type:'line',data:{labels:['يناير','فبراير','مارس','أبريل','مايو','يونيو'],datasets:[{label:'الإنجاز الفعلي',data:[20,35,50,62,78,84],borderColor:'#2563a8',backgroundColor:'rgba(37,99,168,0.1)',tension:0.4,fill:true},{label:'المستهدف',data:[30,40,55,65,80,90],borderColor:'#c0392b',borderDash:[5,5],tension:0.4}]},options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{labels:{font:{family:'Cairo',size:11}}}}}});
+}
+function drawPieChart(){
+  var ctx=document.getElementById('chart-pie');if(!ctx)return;
+  if(chartsInit['pie']){chartsInit['pie'].destroy();}
+  chartsInit['pie']=new Chart(ctx,{type:'pie',data:{labels:['تخطيط','موارد بشرية','تقنية','مالية'],datasets:[{data:[40,25,20,15],backgroundColor:['#2563a8','#1a7a4a','#d4700a','#6c3483']}]},options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{position:'bottom',labels:{font:{family:'Cairo',size:11}}}}}});
+}
+function drawBarChart(){
+  var ctx=document.getElementById('chart-bar');if(!ctx)return;
+  if(chartsInit['bar']){chartsInit['bar'].destroy();}
+  chartsInit['bar']=new Chart(ctx,{type:'bar',data:{labels:['دائرة التخطيط','دائرة الموارد','دائرة التقنية','دائرة المالية'],datasets:[{label:'الإنجاز الفعلي',data:[82,95,40,12],backgroundColor:'rgba(37,99,168,0.8)'},{label:'الهدف المخطط',data:[90,100,75,50],backgroundColor:'rgba(192,57,43,0.3)'}]},options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{labels:{font:{family:'Cairo',size:11}}}},scales:{y:{beginAtZero:true,max:100}}}});
+}
+
+// ===================== FORMS =====================
+function fillDeptFilter(){
+  var s=document.getElementById('sf-dept');if(!s||s.options.length>1)return;
+  DEPTS.forEach(function(d){s.add(new Option(d.name,d.name));});
+}
+function renderForms(){
+  var q=(document.getElementById('sf-q')||{value:''}).value.toLowerCase();
+  var dept=(document.getElementById('sf-dept')||{value:''}).value;
+  var exec=(document.getElementById('sf-exec')||{value:''}).value;
+  var apv=(document.getElementById('sf-apv')||{value:''}).value;
+  var prog=(document.getElementById('sf-prog')||{value:''}).value;
+  var list=FORMS.filter(function(f){
+    if(q&&!f.title.toLowerCase().includes(q)&&!f.dept.toLowerCase().includes(q))return false;
+    if(dept&&f.dept!==dept)return false;
+    if(exec&&f.execStatus!==exec)return false;
+    if(apv&&f.approveStatus!==apv)return false;
+    if(prog){var r=prog.split('-');if(f.prog<+r[0]||f.prog>+r[1])return false;}
+    return true;
+  });
+  var tb=document.getElementById('forms-tbl');tb.innerHTML='';
+  list.forEach(function(f){tb.innerHTML+=formRow(f,false);});
+  if(!list.length)tb.innerHTML='<tr><td colspan="9" class="text-center muted" style="padding:20px">لا توجد نتائج</td></tr>';
+}
+function formRow(f,dash){
+  var isSup=(CU.role==='superadmin'),isOPM=(CU.role==='opm'||isSup);
+  var canEdit=isSup||(CU.role==='opm'&&f.approveStatus!=='معتمد')||(CU.role==='manager'&&f.owner===CU.username&&f.approveStatus!=='معتمد');
+  var editBtn=canEdit?'<button class="btn btn-outline btn-xs" onclick="openForm(\''+f.id+'\')">✏️ تعديل</button>':'<button class="btn btn-ghost btn-xs" onclick="openForm(\''+f.id+'\')">👁 عرض</button>';
+  var apvBtn=(isOPM&&f.approveStatus==='معلق')?'<button class="btn btn-success btn-xs" onclick="openApvModal(\''+f.id+'\')">✓</button>':'';
+  var dlBtn='<button class="btn btn-ghost btn-xs" onclick="downloadForm(\''+f.id+'\')">📄</button>';
+  return'<tr><td><strong>'+f.id+'</strong></td><td>'+f.dept+'</td><td>'+f.title+'</td>'+(dash?'<td>'+f.preparer+'</td><td>'+f.date+'</td>':'')+'<td><div class="prog-mini"><div class="prog-bar"><div class="prog-fill" style="width:'+f.prog+'%"></div></div><span>'+f.prog+'%</span></div></td><td>'+spill(f.execStatus)+'</td><td>'+apill(f.approveStatus)+'</td><td><div class="flex gap8">'+editBtn+apvBtn+dlBtn+'</div></td></tr>';
+}
+function spill(s){var m={'قيد التنفيذ':'p-ip','مكتمل':'p-done','لم يبدأ':'p-ns','متوقف':'p-halt'};return'<span class="pill '+(m[s]||'p-ns')+'">'+s+'</span>';}
+function apill(s){var m={'معتمد':'p-appr','مرفوض':'p-rej','معلق':'p-pend','مسودة':'p-draft'};return'<span class="pill '+(m[s]||'p-draft')+'">'+s+'</span>';}
+
+// ===================== APPROVE =====================
+function initApprove(){
+  var isOPM=(CU.role==='opm'||CU.role==='superadmin');
+  var al=document.getElementById('apv-alert');
+  if(!isOPM){al.className='alert a-danger';al.textContent='⛔ ليس لديك صلاحية الاعتماد';al.classList.remove('hidden');}
+  else al.classList.add('hidden');
+  var tb=document.getElementById('apv-tbl');tb.innerHTML='';
+  (isOPM?FORMS:FORMS.filter(function(){return false;})).forEach(function(f){
+    var btns=(isOPM&&f.approveStatus==='معلق')?'<button class="btn btn-success btn-xs" onclick="openApvModal(\''+f.id+'\')">✓ اعتماد</button><button class="btn btn-danger btn-xs" onclick="openApvModal(\''+f.id+'\',true)">✗ رفض</button>':'<button class="btn btn-ghost btn-xs" onclick="openForm(\''+f.id+'\')">👁 عرض</button>';
+    tb.innerHTML+='<tr><td><strong>'+f.id+'</strong></td><td>'+f.dept+'</td><td>'+f.title+'</td><td>'+f.preparer+'</td><td>'+f.date+'</td><td><div class="prog-mini"><div class="prog-bar"><div class="prog-fill" style="width:'+f.prog+'%"></div></div><span>'+f.prog+'%</span></div></td><td>'+apill(f.approveStatus)+'</td><td><div class="flex gap8">'+btns+'</div></td></tr>';
+  });
+}
+function openApvModal(id,reject){
+  pendingApv=id;var f=FORMS.find(function(x){return x.id===id;});
+  document.getElementById('m-apv-title').textContent=(reject?'رفض':'اعتماد')+': '+f.title;
+  document.getElementById('apv-notes').value='';
+  openM('m-approve');
+}
+function doApprove(approve){
+  var r=CU.role;if(r!=='opm'&&r!=='superadmin'){toast('⛔ ليس لديك صلاحية الاعتماد','warn');closeM('m-approve');return;}
+  var f=FORMS.find(function(x){return x.id===pendingApv;});
+  var notes=document.getElementById('apv-notes').value;
+  f.approveStatus=approve?'معتمد':'مرفوض';
+  logAudit(CU.fullname,CU.role,approve?'اعتماد':'رفض',approve?'le-approve':'le-reject',(approve?'اعتمد ':'رفض ')+pendingApv+(notes?' | ملاحظة: '+notes:''),getIP());
+  toast(approve?'✅ تم الاعتماد بنجاح':'❌ تم الرفض',approve?'success':'warn');
+  updateBadges();closeM('m-approve');initApprove();
+}
+
+// ===================== REPORTS =====================
+function renderReports(){
+  var s=FORMS;
+  var done=s.filter(function(f){return f.execStatus==='مكتمل'}).length;
+  var ip=s.filter(function(f){return f.execStatus==='قيد التنفيذ'}).length;
+  var avg=Math.round(s.reduce(function(a,b){return a+b.prog;},0)/s.length);
+  document.getElementById('rp-stats').innerHTML=
+    stat('s1','📋',s.length,'إجمالي الأنشطة','',' ')+
+    stat('s3','✅',done,'مكتملة','',' ')+
+    stat('s2','🔄',ip,'قيد التنفيذ','',' ')+
+    stat('s2','📊',avg+'%','متوسط الإنجاز','',' ');
+  var rows=document.getElementById('rp-dept-rows');rows.innerHTML='';
+  var map={'دائرة التخطيط والمتابعة':82,'دائرة الموارد البشرية':95,'دائرة تقنية المعلومات':40,'دائرة الشؤون المالية':12};
+  Object.keys(map).forEach(function(d){
+    var pct=map[d];
+    var col=pct>=70?'var(--green)':pct>=40?'var(--accent)':'var(--red)';
+    rows.innerHTML+='<div style="margin-bottom:14px"><div style="display:flex;justify-content:space-between;font-size:12px;font-weight:600;margin-bottom:5px;color:var(--text)"><span>'+d+'</span><span>'+pct+'%</span></div><div class="prog-big"><div class="prog-big-fill" style="width:'+pct+'%;background:'+col+'"></div></div></div>';
+  });
+  var tb=document.getElementById('rp-tbl');tb.innerHTML='';
+  s.forEach(function(f){
+    tb.innerHTML+='<tr><td><strong>'+f.id+'</strong></td><td>'+f.dept+'</td><td>'+f.title+'</td><td><div class="prog-mini"><div class="prog-bar"><div class="prog-fill" style="width:'+f.prog+'%"></div></div><span>'+f.prog+'%</span></div></td><td>'+spill(f.execStatus)+'</td><td>'+apill(f.approveStatus)+'</td><td><button class="btn btn-ghost btn-xs" onclick="downloadForm(\''+f.id+'\')">📄 PDF</button><button class="btn btn-ghost btn-xs" onclick="exportExcel(\''+f.id+'\')">📥 Excel</button></td></tr>';
+  });
+}
+
+// ===================== USERS =====================
+var RL={'superadmin':'مشرف عام','opm':'قسم الأداء','manager':'مدير دائرة','user':'موظف','viewer':'عرض فقط'};
+var RC={'superadmin':'rb-s','opm':'rb-o','manager':'rb-m','user':'rb-u','viewer':'rb-v'};
+var UAC={'superadmin':'ua-s','opm':'ua-o','manager':'ua-m','user':'ua-u','viewer':'ua-v'};
+function renderUsers(){
+  if(CU.role!=='superadmin'){document.getElementById('users-list').innerHTML='<div class="alert a-danger">⛔ ليس لديك صلاحية إدارة المستخدمين</div>';return;}
+  var q=(document.getElementById('usr-q')||{value:''}).value.toLowerCase();
+  var roleF=(document.getElementById('usr-role')||{value:''}).value;
+  var stF=(document.getElementById('usr-status')||{value:''}).value;
+  var cont=document.getElementById('users-list');cont.innerHTML='';
+  Object.keys(USERS).filter(function(u){
+    var d=USERS[u];
+    if(q&&!(u+d.fullname+d.dept).toLowerCase().includes(q))return false;
+    if(roleF&&d.role!==roleF)return false;
+    if(stF!==''&&d.active!==+stF)return false;
+    return true;
+  }).forEach(function(u){
+    var d=USERS[u];
+    var isMe=(u===CU.username);
+    cont.innerHTML+='<div class="user-row">'+
+      '<div class="user-av '+UAC[d.role]+'">'+d.avatar+'</div>'+
+      '<div class="user-status '+(d.active?'us-active':'us-disabled')+'"></div>'+
+      '<div class="user-info"><div class="user-name">'+d.fullname+'</div><div class="user-meta">'+u+' | '+d.dept+(d.email?' | '+d.email:'')+'</div></div>'+
+      '<span class="rb '+RC[d.role]+'">'+RL[d.role]+'</span>'+
+      '<span class="pill '+(d.active?'p-appr':'p-rej')+'">'+(d.active?'نشط':'معطّل')+'</span>'+
+      '<div class="flex gap8">'+
+      '<button class="btn btn-outline btn-xs" onclick="editUser(\''+u+'\')">✏️ تعديل</button>'+
+      '<button class="btn btn-'+(d.active?'warning':'success')+' btn-xs" onclick="toggleUser(\''+u+'\')">'+(d.active?'🚫 تعطيل':'✅ تفعيل')+'</button>'+
+      '<button class="btn btn-ghost btn-xs" onclick="resetPw(\''+u+'\')">🔑 كلمة المرور</button>'+
+      (!isMe?'<button class="btn btn-danger btn-xs" onclick="removeUser(\''+u+'\')">🗑 حذف</button>':'')+
+      '</div></div>';
+  });
+}
+function addUser(){
+  if(CU.role!=='superadmin'){toast('⛔ صلاحية المشرف فقط','warn');return;}
+  var u=document.getElementById('nu-user').value.trim();
+  var p=document.getElementById('nu-pass').value;
+  var n=document.getElementById('nu-name').value.trim();
+  var r=document.getElementById('nu-role').value;
+  var d=document.getElementById('nu-dept').value;
+  var e=document.getElementById('nu-email').value.trim();
+  if(!u||!p||!n||!r||!d){toast('⚠️ ملء الحقول المطلوبة','warn');return;}
+  if(p.length<6){toast('⚠️ كلمة المرور يجب أن تكون 6 أحرف على الأقل','warn');return;}
+  if(USERS[u]){toast('⚠️ اسم المستخدم موجود مسبقاً','warn');return;}
+  var av=n.split(' ').slice(0,2).map(function(x){return x[0];}).join('.');
+  USERS[u]={pass:hash(p),role:r,fullname:n,dept:d,email:e,phone:'',active:1,avatar:av};
+  logAudit(CU.fullname,CU.role,'إضافة مستخدم','le-create','أضاف المستخدم: '+u+' ('+RL[r]+')',getIP());
+  toast('✅ تم إضافة المستخدم بنجاح','success');
+  closeM('m-adduser');renderUsers();
+  document.getElementById('nu-user').value='';document.getElementById('nu-pass').value='';
+  document.getElementById('nu-name').value='';document.getElementById('nu-role').value='';
+}
+function editUser(u){
+  var d=USERS[u];
+  document.getElementById('eu-id').value=u;
+  document.getElementById('eu-name').value=d.fullname;
+  document.getElementById('eu-role').value=d.role;
+  document.getElementById('eu-email').value=d.email||'';
+  document.getElementById('eu-pass').value='';
+  var s=document.getElementById('eu-dept');while(s.options.length>1)s.remove(1);
+  DEPTS.forEach(function(dp){var o=new Option(dp.name,dp.name);s.add(o);});
+  s.value=d.dept;
+  openM('m-edituser');
+}
+function saveEditUser(){
+  var u=document.getElementById('eu-id').value;
+  var d=USERS[u];if(!d)return;
+  d.fullname=document.getElementById('eu-name').value||d.fullname;
+  d.role=document.getElementById('eu-role').value||d.role;
+  d.email=document.getElementById('eu-email').value||d.email;
+  d.dept=document.getElementById('eu-dept').value||d.dept;
+  var np=document.getElementById('eu-pass').value;
+  if(np){if(np.length<6){toast('⚠️ كلمة المرور قصيرة جداً','warn');return;}d.pass=hash(np);}
+  logAudit(CU.fullname,CU.role,'تعديل مستخدم','le-edit','عدّل بيانات: '+u+(np?' + تغيير كلمة المرور':''),getIP());
+  toast('✅ تم حفظ التعديلات','success');closeM('m-edituser');renderUsers();
+}
+function toggleUser(u){
+  if(u===CU.username){toast('⚠️ لا يمكنك تعطيل حسابك الحالي','warn');return;}
+  USERS[u].active=USERS[u].active?0:1;
+  logAudit(CU.fullname,CU.role,USERS[u].active?'تفعيل حساب':'تعطيل حساب','le-edit','المستخدم: '+u,getIP());
+  toast((USERS[u].active?'✅ تم التفعيل':'🚫 تم التعطيل'),'success');renderUsers();
+}
+function removeUser(u){
+  if(u===CU.username){toast('⚠️ لا يمكنك حذف حسابك الحالي','warn');return;}
+  delete USERS[u];
+  logAudit(CU.fullname,CU.role,'حذف مستخدم','le-delete','حذف المستخدم: '+u,getIP());
+  toast('🗑 تم الحذف','success');renderUsers();
+}
+function resetPw(u){
+  var np=prompt('أدخل كلمة المرور الجديدة للمستخدم '+USERS[u].fullname+':');
+  if(!np)return;
+  if(np.length<6){toast('⚠️ كلمة المرور قصيرة جداً','warn');return;}
+  USERS[u].pass=hash(np);
+  logAudit(CU.fullname,CU.role,'إعادة تعيين كلمة المرور','le-reset','المستخدم: '+u,getIP());
+  toast('✅ تم تغيير كلمة المرور','success');
+}
+
+// ===================== DEPTS =====================
+function renderDepts(){
+  if(CU.role!=='superadmin'){document.getElementById('depts-list').innerHTML='<div class="alert a-danger">⛔ ليس لديك صلاحية الوصول</div>';return;}
+  var cont=document.getElementById('depts-list');cont.innerHTML='';
+  var card=document.createElement('div');card.className='card';
+  var h='<div class="card-header"><div class="card-title">قائمة الدوائر ('+DEPTS.length+')</div></div><div class="tbl-wrap"><table class="dtbl"><thead><tr><th>الدائرة</th><th>الرمز</th><th>المدير</th><th>إجراءات</th></tr></thead><tbody>';
+  DEPTS.forEach(function(d,i){h+='<tr><td><strong>'+d.name+'</strong></td><td><span class="pill p-ip">'+d.code+'</span></td><td>'+d.mgr+'</td><td><div class="flex gap8"><button class="btn btn-danger btn-xs" onclick="removeDept('+i+')">🗑 حذف</button></div></td></tr>';});
+  h+='</tbody></table></div>';card.innerHTML=h;cont.appendChild(card);
+}
+function addDept(){
+  var n=document.getElementById('nd-name').value.trim();
+  var m=document.getElementById('nd-mgr').value.trim();
+  var c=document.getElementById('nd-code').value.trim().toUpperCase();
+  if(!n){toast('⚠️ أدخل اسم الدائرة','warn');return;}
+  DEPTS.push({name:n,code:c||'NEW',mgr:m||'—'});
+  logAudit(CU.fullname,CU.role,'إضافة دائرة','le-create','دائرة جديدة: '+n,getIP());
+  toast('✅ تم إضافة الدائرة','success');closeM('m-adddept');renderDepts();populateDeptSelects();
+}
+function removeDept(i){
+  var n=DEPTS[i].name;DEPTS.splice(i,1);
+  logAudit(CU.fullname,CU.role,'حذف دائرة','le-delete','دائرة: '+n,getIP());
+  toast('🗑 تم الحذف','success');renderDepts();
+}
+
+// ===================== ZERO DATA =====================
+function initZero(){
+  var isSup=(CU.role==='superadmin');
+  document.getElementById('zero-deny').classList.toggle('hidden',isSup);
+  document.getElementById('zero-content').classList.toggle('hidden',!isSup);
+  if(!isSup)return;
+  // populate dept
+  var s=document.getElementById('zero-dept');while(s.options.length>1)s.remove(1);
+  DEPTS.forEach(function(d){s.add(new Option(d.name,d.name));});
+  document.getElementById('zero-type').onchange=function(){
+    var v=this.value;
+    document.getElementById('zero-dept-wrap').style.display=(v==='dept')?'block':'none';
+    document.getElementById('zero-year-wrap').style.display=(v==='year')?'block':'none';
+  };
+  renderZeroLog();
+}
+function renderZeroLog(){
+  var cont=document.getElementById('zero-log');if(!cont)return;
+  if(!ZERO_LOG.length){cont.innerHTML='<div class="xs muted text-center" style="padding:20px">لا توجد عمليات سابقة</div>';return;}
+  cont.innerHTML='';ZERO_LOG.forEach(function(z){
+    cont.innerHTML+='<div class="log-entry le-zero"><div class="log-meta"><span class="log-user">'+z.user+'</span><span class="log-time">'+z.time+'</span></div><div class="xs muted">'+z.desc+'</div></div>';
+  });
+}
+function openZeroConfirm(){
+  if(CU.role!=='superadmin'){toast('⛔ المشرف العام فقط','warn');return;}
+  var type={'progress':'تصفير نسب الإنجاز','dept':'تصفير بيانات دائرة محددة','year':'تصفير بيانات سنة معينة','all':'تصفير جميع البيانات والأنشطة'}[document.getElementById('zero-type').value];
+  document.getElementById('zero-confirm-msg').innerHTML='سيتم: <strong style="color:var(--red)">'+type+'</strong><br>هذه العملية لا يمكن التراجع عنها إلا من خلال النسخة الاحتياطية.';
+  document.getElementById('zero-confirm-inp').value='';
+  openM('m-zero');
+}
+function executeZero(){
+  if(document.getElementById('zero-confirm-inp').value!=='تأكيد التصفير'){toast('⚠️ يُرجى كتابة النص بشكل صحيح','warn');return;}
+  var type=document.getElementById('zero-type').value;
+  if(document.getElementById('zero-backup-chk').checked)createBackupSilent();
+  if(type==='progress'){FORMS.forEach(function(f){f.prog=0;});}
+  else if(type==='dept'){var d=document.getElementById('zero-dept').value;FORMS.forEach(function(f){if(f.dept===d)f.prog=0;});}
+  else if(type==='all'){FORMS.forEach(function(f){f.prog=0;f.execStatus='لم يبدأ';f.approveStatus='مسودة';});}
+  var desc={progress:'تصفير نسب الإنجاز',dept:'تصفير دائرة: '+document.getElementById('zero-dept').value,year:'تصفير سنة: '+document.getElementById('zero-year').value,all:'تصفير شامل لجميع البيانات'}[type];
+  var now=new Date().toLocaleString('ar-IQ');
+  ZERO_LOG.push({user:CU.fullname,time:now,desc:desc});
+  logAudit(CU.fullname,CU.role,'تصفير بيانات','le-zero',desc,getIP());
+  closeM('m-zero');toast('✅ تم التصفير بنجاح — تم تسجيل العملية','success');
+  renderZeroLog();updateBadges();
+}
+
+// ===================== BACKUP =====================
+function initBackup(){
+  var isSup=(CU.role==='superadmin');
+  document.getElementById('backup-deny').classList.toggle('hidden',isSup);
+  document.getElementById('backup-content').classList.toggle('hidden',!isSup);
+  if(isSup){renderBackupTable();fillRestoreSel();}
+}
+function createBackupSilent(){createBackupCore('تلقائي قبل التصفير');}
+function createBackup(){
+  if(CU.role!=='superadmin'){toast('⛔ المشرف العام فقط','warn');return;}
+  var type=document.getElementById('bk-type')?document.getElementById('bk-type').value:'نسخة كاملة';
+  createBackupCore(type);
+}
+function createBackupCore(type){
+  var snap=JSON.stringify({forms:FORMS,users:Object.keys(USERS).map(function(u){return{u:u,d:USERS[u]};}),depts:DEPTS,time:new Date().toISOString()});
+  var bk={id:'BK-'+Date.now(),date:new Date().toLocaleString('ar-IQ'),type:type,size:Math.round(snap.length/1024*10)/10+' KB',creator:CU?CU.fullname:'النظام',data:snap};
+  BACKUPS.unshift(bk);
+  logAudit(CU?CU.fullname:'النظام','superadmin','نسخ احتياطي','le-create','نسخة: '+type,getIP());
+  toast('💾 تم إنشاء النسخة الاحتياطية','success');renderBackupTable();fillRestoreSel();
+}
+function renderBackupTable(){
+  var tb=document.getElementById('bk-tbl');if(!tb)return;tb.innerHTML='';
+  BACKUPS.forEach(function(b,i){
+    tb.innerHTML+='<tr><td>'+b.id+'</td><td>'+b.date+'</td><td>'+b.type+'</td><td>'+b.size+'</td><td>'+b.creator+'</td><td><div class="flex gap8"><button class="btn btn-outline btn-xs" onclick="downloadBackup(\''+b.id+'\')">📥 تنزيل</button><button class="btn btn-danger btn-xs" onclick="deleteBackup('+i+')">🗑</button></div></td></tr>';
+  });
+  if(!BACKUPS.length)tb.innerHTML='<tr><td colspan="6" class="text-center muted" style="padding:20px">لا توجد نسخ احتياطية</td></tr>';
+}
+function fillRestoreSel(){var s=document.getElementById('bk-restore-sel');if(!s)return;s.innerHTML='';BACKUPS.forEach(function(b){s.add(new Option(b.id+' — '+b.date,b.id));});}
+function restoreBackup(){
+  var id=document.getElementById('bk-restore-sel').value;
+  var bk=BACKUPS.find(function(b){return b.id===id;});
+  if(!bk){toast('اختر نسخة أولاً','warn');return;}
+  if(!confirm('هل تريد الاستعادة من النسخة '+id+'؟ سيتم استبدال البيانات الحالية.'))return;
+  try{var d=JSON.parse(bk.data);FORMS.length=0;d.forms.forEach(function(f){FORMS.push(f);});logAudit(CU.fullname,CU.role,'استعادة نسخة احتياطية','le-edit','نسخة: '+id,getIP());toast('✅ تمت الاستعادة بنجاح','success');}catch(e){toast('⚠️ خطأ في الاستعادة','warn');}
+}
+function downloadBackup(id){toast('📥 جارٍ تنزيل النسخة '+id+'...','success');}
+function deleteBackup(i){BACKUPS.splice(i,1);renderBackupTable();fillRestoreSel();toast('🗑 تم الحذف','success');}
+
+// ===================== NEW FORM =====================
+function initNewForm(id){
+  editingFormId=id||null;
+  rowCount=0;
+  var isSup=(CU.role==='superadmin'),isOPM=(CU.role==='opm'||isSup),isViewer=(CU.role==='viewer');
+  var f=id?FORMS.find(function(x){return x.id===id;}):null;
+  var isApvd=f&&f.approveStatus==='معتمد';
+  var isSent=f&&f.approveStatus!=='مسودة';
+  var canEdit=isSup||(CU.role==='opm'&&!isApvd)||(CU.role==='manager'&&f&&f.owner===CU.username&&!isApvd&&!isSent)||(CU.role==='user'&&!f);
+  var ro=isViewer||(!canEdit&&!isSup&&f);
+  document.getElementById('nf-title-ph').textContent=f?(ro?'👁 عرض الاستمارة':'✏️ تعديل الاستمارة'):'➕ استمارة جديدة';
+  document.getElementById('nf-breadcrumb').textContent=f?'استمارة: '+f.id:'استمارة جديدة';
+  document.getElementById('nf-num').textContent=f?f.id:'OPM-2025-____';
+  document.getElementById('nf-alert-ro').classList.toggle('hidden',!isViewer);
+  document.getElementById('nf-alert-ap').classList.toggle('hidden',!isApvd||isSup);
+  document.getElementById('nf-alert-lk').classList.toggle('hidden',!(!isViewer&&!isApvd&&isSent&&!isSup&&!isOPM));
+  // fill
+  if(f){
+    V('nf-dept',f.dept);V('nf-plan-title',f.title);V('nf-preparer',f.preparer);V('nf-date',f.date);
+    V('nf-inst',f.inst||'');
+    updProg(f.prog);document.getElementById('prog-in').value=f.prog;
+    document.querySelectorAll('input[name="exec-s"]').forEach(function(rb){rb.checked=rb.value===f.execStatus;});
+  } else {
+    document.querySelectorAll('.nf-inp').forEach(function(x){x.value='';});
+    document.getElementById('nf-date').value=new Date().toISOString().split('T')[0];
+    updProg(0);document.getElementById('prog-in').value=0;
+  }
+  // activities
+  var ab=document.getElementById('act-body');ab.innerHTML='';addRow();
+  // lock
+  document.querySelectorAll('.nf-inp').forEach(function(x){if(x.id!=='opm-notes')x.disabled=ro||(isApvd&&!isSup);});
+  document.getElementById('opm-notes').disabled=!isOPM;
+  document.getElementById('add-row-btn').classList.toggle('hidden',ro||(isApvd&&!isSup));
+  document.getElementById('btn-submit').classList.toggle('hidden',ro||isApvd&&!isSup);
+  document.getElementById('btn-draft').classList.toggle('hidden',ro);
+  document.getElementById('btn-reopen').classList.toggle('hidden',!isSup||!isSent);
+  document.getElementById('btn-del-form').classList.toggle('hidden',!isSup||!f);
+  // file upload
+  document.getElementById('nf-files').onchange=function(){
+    var pv=document.getElementById('files-preview');pv.innerHTML='';
+    Array.from(this.files).forEach(function(file){
+      pv.innerHTML+='<span class="pill p-ip">📎 '+file.name+'</span>';
+    });
+  };
+}
+function V(id,val){var el=document.getElementById(id);if(el)el.value=val;}
+function openForm(id){editingFormId=id;goPage('newform');initNewForm(id);}
+function addRow(){
+  rowCount++;
+  var ro=(CU.role==='viewer');
+  var ab=document.getElementById('act-body');
+  var dis=ro?'disabled':'';
+  ab.innerHTML+='<tr><td class="ntd">'+rowCount+'</td>'+
+    '<td><input type="text" placeholder="اسم النشاط" '+dis+'></td><td><textarea placeholder="الوصف..." '+dis+'></textarea></td>'+
+    '<td><input type="text" placeholder="الهدف" '+dis+'></td><td><textarea placeholder="KPI..." '+dis+'></textarea></td>'+
+    '<td><input type="number" min="0" max="100" placeholder="%" '+dis+'></td>'+
+    '<td><input type="date" '+dis+'></td><td><input type="date" '+dis+'></td>'+
+    '<td><input type="text" placeholder="الجهة" '+dis+'></td><td><input type="text" placeholder="الجهات الساندة" '+dis+'></td>'+
+    '<td><input type="text" placeholder="المبلغ" '+dis+'></td>'+
+    '<td><select '+dis+'><option value="">اختر...</option><option>الميزانية الحكومية</option><option>منحة خارجية</option><option>تمويل ذاتي</option></select></td>'+
+    '<td><textarea placeholder="المخرجات..." '+dis+'></textarea></td><td><textarea placeholder="المخاطر..." '+dis+'></textarea></td>'+
+    '<td><textarea placeholder="المعوقات..." '+dis+'></textarea></td><td><textarea placeholder="الحلول..." '+dis+'></textarea></td>'+
+    '<td><button class="btn btn-danger btn-xs" onclick="this.closest(\'tr\').remove();rowCount--;reNumRows()">🗑</button></td></tr>';
+}
+function reNumRows(){document.querySelectorAll('#act-body tr .ntd').forEach(function(td,i){td.textContent=i+1;});rowCount=document.querySelectorAll('#act-body tr').length;}
+function updProg(v){
+  document.getElementById('prog-inner').style.width=v+'%';
+  var col=v>=70?'var(--green)':v>=40?'var(--accent)':'var(--red)';
+  document.getElementById('prog-inner').style.background=col;
+  document.getElementById('prog-lbl').textContent=Math.round(v)+'%';
+}
+function validateForm(){
+  var ok=true;
+  var req=['nf-inst','nf-dept','nf-mgr','nf-preparer','nf-pos','nf-date','nf-phone','nf-plan-title'];
+  req.forEach(function(id){
+    var el=document.getElementById(id);if(!el)return;
+    var ferr=document.getElementById('e-'+id.replace('nf-',''));
+    if(!el.value.trim()){el.classList.add('invalid');if(ferr)ferr.style.display='block';ok=false;}
+    else{el.classList.remove('invalid');if(ferr)ferr.style.display='none';}
+  });
+  // email
+  var em=document.getElementById('nf-email');
+  if(em&&em.value&&!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(em.value)){em.classList.add('invalid');document.getElementById('e-email').style.display='block';ok=false;}
+  return ok;
+}
+function submitForm(){
+  if(CU.role==='viewer'){toast('⛔ ليس لديك صلاحية الإرسال','warn');return;}
+  if(!validateForm()){toast('⚠️ يُرجى ملء جميع الحقول المطلوبة','warn');return;}
+  var title=document.getElementById('nf-plan-title').value;
+  var dept=document.getElementById('nf-dept').value;
+  var prog=parseInt(document.getElementById('prog-in').value)||0;
+  var exec=document.querySelector('input[name="exec-s"]:checked');
+  var execV=exec?exec.value:'لم يبدأ';
+  var num=editingFormId||'OPM-2025-'+String(Math.floor(Math.random()*900+100));
+  if(!editingFormId){
+    FORMS.push({id:num,inst:document.getElementById('nf-inst').value,dept:dept,title:title,preparer:CU.fullname,date:new Date().toISOString().split('T')[0],prog:prog,execStatus:execV,approveStatus:'معلق',owner:CU.username});
+  } else {
+    var f=FORMS.find(function(x){return x.id===editingFormId;});
+    if(f){f.prog=prog;f.execStatus=execV;f.title=title;f.dept=dept;}
+  }
+  document.getElementById('nf-num').textContent=num;
+  logAudit(CU.fullname,CU.role,editingFormId?'تعديل':'إنشاء',editingFormId?'le-edit':'le-create',(editingFormId?'عدّل':'أنشأ')+' الاستمارة '+num,getIP());
+  updateBadges();toast('✅ تم الإرسال بنجاح — رقم: '+num,'success');
+  editingFormId=num;initNewForm(num);
+}
+function saveDraft(){
+  logAudit(CU.fullname,CU.role,'حفظ مسودة','le-edit','حفظ مسودة للاستمارة',getIP());
+  toast('💾 تم حفظ المسودة','success');
+}
+function reopenForm(){
+  if(CU.role!=='superadmin'){toast('⛔ المشرف العام فقط','warn');return;}
+  var f=editingFormId?FORMS.find(function(x){return x.id===editingFormId;}):null;
+  if(f){f.approveStatus='مسودة';logAudit(CU.fullname,CU.role,'إعادة فتح','le-edit','أعاد فتح: '+editingFormId,getIP());}
+  toast('🔓 تم إعادة الفتح','success');initNewForm(editingFormId);
+}
+function deleteForm(){
+  if(CU.role!=='superadmin'){toast('⛔ المشرف العام فقط','warn');return;}
+  if(!editingFormId)return;
+  FORMS=FORMS.filter(function(x){return x.id!==editingFormId;});
+  logAudit(CU.fullname,CU.role,'حذف','le-delete','حذف الاستمارة: '+editingFormId,getIP());
+  toast('🗑 تم الحذف','success');updateBadges();goPage('forms');
+}
+
+// ===================== PREVIEW =====================
+function openPreview(){
+  var pc=document.getElementById('preview-content');
+  var inst=document.getElementById('nf-inst')?document.getElementById('nf-inst').value:'—';
+  var dept=document.getElementById('nf-dept')?document.getElementById('nf-dept').value:'—';
+  var title=document.getElementById('nf-plan-title')?document.getElementById('nf-plan-title').value:'—';
+  var prep=document.getElementById('nf-preparer')?document.getElementById('nf-preparer').value:'—';
+  var date=document.getElementById('nf-date')?document.getElementById('nf-date').value:'—';
+  var prog=document.getElementById('prog-in')?document.getElementById('prog-in').value:0;
+  var exec=document.querySelector('input[name="exec-s"]:checked');
+  pc.innerHTML='<div class="preview-wrap">'+
+    '<div class="preview-header"><h2 style="font-size:15px;font-weight:700">استمارة متابعة وتنفيذ الخطة السنوية</h2><p style="font-size:10px;opacity:0.6">قسم الأداء المؤسسي | OPM-AP-001</p></div>'+
+    '<div class="preview-sec"><h4>معلومات الجهة</h4>'+
+    pfield('المؤسسة',inst)+pfield('الدائرة',dept)+pfield('معدّ الاستمارة',prep)+pfield('التاريخ',date)+'</div>'+
+    '<div class="preview-sec"><h4>معلومات الخطة</h4>'+pfield('عنوان الخطة',title)+'</div>'+
+    '<div class="preview-sec"><h4>حالة التنفيذ</h4>'+pfield('نسبة الإنجاز',prog+'%')+pfield('الحالة',exec?exec.value:'—')+'</div>'+
+    '</div>';
+  openM('m-preview');
+}
+function pfield(l,v){return'<div class="preview-field"><span class="pf-lbl">'+l+':</span><span class="pf-val">'+v+'</span></div>';}
+
+// ===================== EXPORT =====================
+function exportExcel(id){
+  var data='رقم الاستمارة\tالدائرة\tالعنوان\tالمعدّ\tالتاريخ\tالإنجاز\tالتنفيذ\tالاعتماد\n';
+  (id?FORMS.filter(function(f){return f.id===id;}):FORMS).forEach(function(f){data+=f.id+'\t'+f.dept+'\t'+f.title+'\t'+f.preparer+'\t'+f.date+'\t'+f.prog+'%\t'+f.execStatus+'\t'+f.approveStatus+'\n';});
+  var b=new Blob(['\ufeff'+data],{type:'text/tab-separated-values;charset=utf-8'});
+  var a=document.createElement('a');a.href=URL.createObjectURL(b);a.download='تقرير_الأداء_المؤسسي.xls';a.click();
+  logAudit(CU.fullname,CU.role,'تصدير Excel','le-edit','تصدير ملف Excel',getIP());
+  toast('📥 جارٍ تنزيل ملف Excel...','success');
+}
+function exportPDF(){
+  logAudit(CU.fullname,CU.role,'تصدير PDF','le-edit','طباعة / تصدير PDF',getIP());
+  window.print();
+}
+function exportFormPDF(){exportPDF();}
+function downloadForm(id){toast('📄 جارٍ تصدير الاستمارة '+id+' بصيغة PDF...','success');}
+function exportAuditLog(){
+  var data='المستخدم\tالعملية\tالتفاصيل\tIP\tالوقت\n';
+  AUDIT.forEach(function(e){data+=e.user+'\t'+e.action+'\t'+e.detail+'\t'+(e.ip||'—')+'\t'+e.time+'\n';});
+  var b=new Blob(['\ufeff'+data],{type:'text/tab-separated-values;charset=utf-8'});
+  var a=document.createElement('a');a.href=URL.createObjectURL(b);a.download='سجل_النشاطات.csv';a.click();
+  toast('📥 تم تصدير السجل','success');
+}
+
+// ===================== AUDIT LOG =====================
+function logAudit(user,role,action,type,detail,ip){
+  var now=new Date();
+  AUDIT.unshift({user:user,role:role,action:action,type:type,detail:detail,ip:ip||'—',time:now.toLocaleDateString('ar-IQ')+' '+now.toLocaleTimeString('ar-IQ',{hour:'2-digit',minute:'2-digit'})});
+}
+function renderAudit(){
+  var q=(document.getElementById('audit-q')||{value:''}).value.toLowerCase();
+  var tf=(document.getElementById('audit-type')||{value:''}).value;
+  var list=AUDIT.filter(function(e){
+    if(q&&!(e.user+e.detail+e.action).toLowerCase().includes(q))return false;
+    if(tf&&e.action!==tf)return false;
+    return true;
+  });
+  var cont=document.getElementById('audit-body');cont.innerHTML='';
+  if(!list.length){cont.innerHTML='<div class="xs muted text-center" style="padding:16px">لا توجد سجلات</div>';return;}
+  list.forEach(function(e){
+    cont.innerHTML+='<div class="log-entry '+(e.type||'le-login')+'"><div class="log-meta">'+
+      '<span class="log-user">'+e.user+'</span>'+
+      '<span class="rb '+(RC[e.role]||'rb-v')+'" style="font-size:9px">'+(RL[e.role]||e.role||'—')+'</span>'+
+      '<span class="pill p-ip" style="font-size:9px">'+e.action+'</span>'+
+      '<span class="log-ip">IP: '+(e.ip||'—')+'</span>'+
+      '<span class="log-time">'+e.time+'</span>'+
+      '</div><div class="xs muted">'+e.detail+'</div></div>';
+  });
+}
+
+// ===================== NOTIFICATIONS =====================
+function renderNotifs(){
+  var cont=document.getElementById('notif-body');cont.innerHTML='';
+  if(!NOTIFS.length){cont.innerHTML='<div class="xs muted text-center" style="padding:16px">لا توجد إشعارات</div>';return;}
+  NOTIFS.forEach(function(n,i){
+    cont.innerHTML+='<div class="log-entry '+(n.read?'':'le-create')+'"><div class="log-meta"><span class="log-user">'+(n.read?'':'🔴 ')+n.msg+'</span><span class="log-time">'+n.time+'</span></div><button class="btn btn-ghost btn-xs" onclick="markRead('+i+')">تحديد كمقروء</button></div>';
+  });
+}
+function markRead(i){NOTIFS[i].read=true;updateBadges();renderNotifs();}
+
+// ===================== HELPERS =====================
+function updateBadges(){
+  var pend=FORMS.filter(function(f){return f.approveStatus==='معلق';}).length;
+  var nb=document.getElementById('nb-apv');if(nb){nb.textContent=pend;nb.style.display=pend?'':'none';}
+  document.getElementById('nb-forms').textContent=FORMS.length;
+  var unread=NOTIFS.filter(function(n){return!n.read;}).length;
+  var nc=document.getElementById('notif-cnt');if(nc){nc.textContent=unread;nc.style.display=unread?'flex':'none';}
+}
+
+function openM(id){
+  document.getElementById(id).classList.add('open');
+  if(id==='m-audit')renderAudit();
+  if(id==='m-notif'){renderNotifs();}
+}
+function closeM(id){document.getElementById(id).classList.remove('open');}
+
+var toastTimer;
+function toast(msg,type){
+  var t=document.getElementById('toast');
+  t.textContent=msg;t.className='toast t-'+(type||'info')+' show';
+  clearTimeout(toastTimer);toastTimer=setTimeout(function(){t.classList.remove('show');},3500);
+}
+function toggleDark(){
+  darkMode=!darkMode;
+  document.documentElement.setAttribute('data-theme',darkMode?'dark':'');
+  document.getElementById('dark-btn').textContent=darkMode?'☀️':'🌙';
+  // redraw charts
+  Object.keys(chartsInit).forEach(function(k){if(chartsInit[k])chartsInit[k].destroy();delete chartsInit[k];});
+}
+
+document.querySelectorAll('.modal-overlay').forEach(function(el){el.addEventListener('click',function(e){if(e.target===el)el.classList.remove('open');});});
+document.addEventListener('keydown',function(e){
+  if(e.key==='Enter'&&document.getElementById('login-page').style.display!=='none')doLogin();
+  if(e.key==='Escape')document.querySelectorAll('.modal-overlay.open').forEach(function(m){m.classList.remove('open');});
 });
 
-// ── Boot ───────────────────────────────────────────────────
-(async () => {
-  if (State.darkMode) document.documentElement.setAttribute('data-theme','dark');
-  const loggedIn = await checkSession();
-  if (loggedIn) renderApp();
-  else renderLogin();
-})();
-
-
-// ============================================================
-// FILE: scripts/backup.sh
-// ============================================================
-#!/bin/bash
-# =============================================
-# نظام الأداء المؤسسي — Backup Script
-# =============================================
-set -euo pipefail
-
-DATE=$(date +%Y-%m-%d_%H-%M-%S)
-BACKUP_DIR="${BACKUP_PATH:-/var/backups/opm-system}"
-DB_NAME="${DB_NAME:-opm_system}"
-DB_USER="${DB_USER:-opm_user}"
-DB_PASS="${DB_PASS:-}"
-PROJECT_DIR="${PROJECT_DIR:-/var/www/html}"
-RETAIN_DAYS="${BACKUP_RETAIN_DAYS:-30}"
-LOG_FILE="/var/log/opm-backup.log"
-
-log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" | tee -a "$LOG_FILE"; }
-
-log "🚀 بدء النسخ الاحتياطي — $DATE"
-
-mkdir -p "$BACKUP_DIR/db" "$BACKUP_DIR/files"
-
-# Database backup
-if mysqldump -u "$DB_USER" -p"$DB_PASS" \
-    --single-transaction --routines --triggers \
-    "$DB_NAME" | gzip > "$BACKUP_DIR/db/db_$DATE.sql.gz"; then
-  log "✅ قاعدة البيانات: نجح ($(du -sh "$BACKUP_DIR/db/db_$DATE.sql.gz" | cut -f1))"
-else
-  log "❌ قاعدة البيانات: فشل"
-fi
-
-# Files backup
-if tar -czf "$BACKUP_DIR/files/files_$DATE.tar.gz" \
-    --exclude='node_modules' --exclude='.git' --exclude='*.log' \
-    "$PROJECT_DIR" 2>/dev/null; then
-  log "✅ الملفات: نجح ($(du -sh "$BACKUP_DIR/files/files_$DATE.tar.gz" | cut -f1))"
-else
-  log "❌ الملفات: فشل"
-fi
-
-# Cleanup old backups
-find "$BACKUP_DIR" -name "*.gz" -mtime "+$RETAIN_DAYS" -delete
-log "🗑 حذف النسخ الأقدم من $RETAIN_DAYS يوم"
-log "✅ اكتمل: $DATE"
-
-
-// ============================================================
-// FILE: scripts/deploy.sh
-// ============================================================
-#!/bin/bash
-# =============================================
-# نظام الأداء المؤسسي — Deploy Script
-# الاستخدام: bash scripts/deploy.sh [branch]
-# =============================================
-set -euo pipefail
-
-BRANCH="${1:-main}"
-PROJECT_DIR="/var/www/html"
-APP_NAME="opm-system"
-
-echo "🚀 بدء انتشار نظام الأداء المؤسسي..."
-echo "📂 المسار: $PROJECT_DIR | الفرع: $BRANCH"
-
-cd "$PROJECT_DIR"
-
-echo "📥 جلب التحديثات..."
-git fetch origin
-git checkout "$BRANCH"
-git pull origin "$BRANCH"
-
-echo "📦 تثبيت الحزم..."
-npm ci --only=production
-
-echo "🏗 بناء المشروع..."
-npm run build 2>/dev/null || true
-
-echo "🔄 إعادة تشغيل التطبيق..."
-pm2 reload "$APP_NAME" --update-env
-
-echo "✅ التحقق من الحالة..."
-sleep 2
-pm2 status "$APP_NAME"
-STATUS=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:3000/health)
-echo "🌐 HTTP Status: $STATUS"
-
-[ "$STATUS" = "200" ] && echo "✅ الانتشار ناجح!" || echo "⚠️ تحقق من الـ Logs"
-
-
-// ============================================================
-// FILE: scripts/setup-server.sh
-// ============================================================
-#!/bin/bash
-# =============================================
-# نظام الأداء المؤسسي — Server Setup Script
-# الاستخدام: bash scripts/setup-server.sh
-# يُشغَّل مرة واحدة فقط على السيرفر الجديد
-# =============================================
-set -euo pipefail
-
-echo "🔧 بدء إعداد السيرفر..."
-
-# Update system
-apt update && apt upgrade -y
-apt install -y curl wget git unzip vim htop ufw fail2ban cron build-essential
-
-# Node.js 20 LTS
-curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
-apt install -y nodejs
-npm install -g pm2 yarn
-
-# PHP 8.2
-add-apt-repository ppa:ondrej/php -y && apt update
-apt install -y php8.2 php8.2-cli php8.2-fpm php8.2-mysql php8.2-curl php8.2-mbstring php8.2-xml php8.2-zip
-
-# MySQL
-apt install -y mysql-server
-systemctl enable --now mysql
-
-# Nginx
-apt install -y nginx
-systemctl enable --now nginx
-
-# Firewall
-ufw --force reset
-ufw default deny incoming
-ufw default allow outgoing
-ufw allow 22/tcp
-ufw allow 80/tcp
-ufw allow 443/tcp
-ufw --force enable
-
-# Directories
-mkdir -p /var/www/html /var/backups/opm-system/{db,files} /var/log/opm-system
-chown -R www-data:www-data /var/www/html
-
-# Nginx config
-cat > /etc/nginx/sites-available/opm-system << 'NGINX'
-server {
-    listen 80;
-    server_name 192.168.68.100;
-    charset utf-8;
-    gzip on;
-    gzip_types text/plain application/javascript application/json text/css;
-    location / {
-        proxy_pass http://127.0.0.1:3000;
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection 'upgrade';
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_cache_bypass $http_upgrade;
-    }
-    location ~* \.(js|css|png|jpg|ico|woff2)$ { expires 7d; }
-    location ~ /\.env { deny all; }
-    access_log /var/log/nginx/opm-access.log;
-    error_log  /var/log/nginx/opm-error.log;
-}
-NGINX
-
-ln -sf /etc/nginx/sites-available/opm-system /etc/nginx/sites-enabled/
-rm -f /etc/nginx/sites-enabled/default
-nginx -t && systemctl reload nginx
-
-echo "✅ إعداد السيرفر اكتمل!"
-echo "➡️  انتقل إلى /var/www/html وارفع مشروعك"
-
-
-// ============================================================
-// FILE: nginx/opm-system.conf
-// ============================================================
-# Full Nginx configuration — copy to /etc/nginx/sites-available/
-server {
-    listen 80;
-    server_name 192.168.68.100;
-    charset utf-8;
-
-    # Security
-    add_header X-Frame-Options "SAMEORIGIN" always;
-    add_header X-XSS-Protection "1; mode=block" always;
-    add_header X-Content-Type-Options "nosniff" always;
-
-    # Gzip
-    gzip on;
-    gzip_vary on;
-    gzip_min_length 10240;
-    gzip_types text/plain text/css application/json application/javascript text/xml;
-
-    # Proxy to Node.js
-    location / {
-        proxy_pass http://127.0.0.1:3000;
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection 'upgrade';
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_cache_bypass $http_upgrade;
-        proxy_read_timeout 300;
-    }
-
-    # Static files cache
-    location ~* \.(jpg|jpeg|png|gif|ico|css|js|woff|woff2|ttf|svg)$ {
-        expires 7d;
-        add_header Cache-Control "public, immutable";
-    }
-
-    # Block sensitive files
-    location ~ /\.(env|git|htaccess) { deny all; }
-
-    # Logs
-    access_log /var/log/nginx/opm-access.log;
-    error_log  /var/log/nginx/opm-error.log;
-}
-
-
-// ============================================================
-// FILE: README.md
-// ============================================================
-# نظام إدارة الأداء المؤسسي 🏛️
-## Institutional Performance Management System — v3.0
-
-نظام متكامل لإدارة ومتابعة الخطط السنوية للمؤسسات الحكومية.  
-يدعم اللغة العربية بالكامل مع واجهة RTL احترافية.
-
----
-
-## 🏗️ هيكل المشروع
-
-```
-opm-system/
-├── server/
-│   ├── index.js              # نقطة الدخول الرئيسية
-│   ├── db/
-│   │   ├── connection.js     # اتصال MySQL
-│   │   ├── schema.sql        # هيكل قاعدة البيانات
-│   │   └── seed.js           # البيانات الأولية
-│   ├── middleware/
-│   │   └── auth.js           # صلاحيات + XSS protection
-│   ├── routes/
-│   │   ├── auth.js           # تسجيل دخول/خروج
-│   │   ├── forms.js          # الاستمارات CRUD
-│   │   ├── users.js          # إدارة المستخدمين
-│   │   ├── reports.js        # التقارير + تصفير
-│   │   ├── audit.js          # سجل النشاطات
-│   │   └── api.js            # واجهات عامة
-│   └── utils/
-│       ├── logger.js         # Winston logger
-│       ├── audit.js          # تسجيل العمليات
-│       └── helpers.js        # دوال مساعدة
-├── public/
-│   ├── index.html            # SPA shell
-│   ├── css/main.css          # التنسيقات (RTL + Dark Mode)
-│   ├── js/app.js             # تطبيق Vanilla JS
-│   └── uploads/              # المرفقات
-├── scripts/
-│   ├── backup.sh             # نسخ احتياطي تلقائي
-│   ├── deploy.sh             # نشر تلقائي
-│   └── setup-server.sh       # إعداد السيرفر
-├── nginx/opm-system.conf     # إعداد Nginx
-├── ecosystem.config.js       # إعداد PM2
-├── package.json
-├── .env.example
-└── README.md
-```
-
----
-
-## ⚡ التثبيت السريع
-
-```bash
-# 1. استنساخ المشروع
-git clone https://github.com/YOUR_USERNAME/opm-system.git
-cd opm-system
-
-# 2. إعداد البيئة
-cp .env.example .env
-nano .env   # عدّل كلمات المرور والإعدادات
-
-# 3. تثبيت الحزم
-npm install
-
-# 4. إعداد قاعدة البيانات
-mysql -u root -p < server/db/schema.sql
-node server/db/seed.js
-
-# 5. تشغيل التطوير
-npm run dev
-
-# 6. تشغيل الإنتاج
-npm start
-# أو باستخدام PM2:
-npm run pm2:start
-```
-
----
-
-## 🔐 الأدوار والصلاحيات
-
-| الدور | الصلاحيات |
-|-------|-----------|
-| مشرف عام | جميع الصلاحيات بلا قيود |
-| قسم الأداء | اعتماد + تقارير + تعديل |
-| مدير دائرة | تعبئة + إرسال (دائرته فقط) |
-| موظف دائرة | تعبئة الاستمارات فقط |
-| عرض فقط | قراءة بلا تعديل |
-
----
-
-## 🗄️ المتطلبات
-
-- **Node.js** 20 LTS+
-- **MySQL** 8.0+
-- **Nginx** 1.20+
-- **PM2** (للإنتاج)
-- **Ubuntu** 22.04 LTS (مُوصى به)
-
----
-
-## 🔧 أوامر مفيدة
-
-```bash
-npm run dev          # تشغيل التطوير (nodemon)
-npm start            # تشغيل الإنتاج
-npm run db:migrate   # تطبيق migrations
-npm run db:seed      # زرع البيانات الأولية
-npm run db:backup    # نسخ احتياطي يدوي
-npm run pm2:start    # تشغيل PM2
-npm run pm2:restart  # إعادة تشغيل PM2
-npm test             # تشغيل الاختبارات
-```
-
----
-
-## 📡 API Endpoints
-
-| Method | Endpoint | الوصف |
-|--------|----------|-------|
-| POST | /auth/login | تسجيل الدخول |
-| POST | /auth/logout | تسجيل الخروج |
-| GET | /auth/me | بيانات المستخدم الحالي |
-| GET | /api/forms | قائمة الاستمارات |
-| POST | /api/forms | إنشاء استمارة |
-| PUT | /api/forms/:id/approve | اعتماد/رفض |
-| DELETE | /api/forms/:id | حذف (مشرف فقط) |
-| GET | /api/users | قائمة المستخدمين |
-| POST | /api/users | إضافة مستخدم |
-| GET | /api/reports/summary | ملخص التقارير |
-| POST | /api/reports/zero | تصفير البيانات |
-| GET | /api/audit | سجل النشاطات |
-| GET | /health | فحص صحة النظام |
-
----
-
-## 🛡️ الأمان
-
-- ✅ bcrypt hashing لكلمات المرور (rounds: 12)
-- ✅ Rate limiting (5 محاولات/15 دقيقة)
-- ✅ Helmet.js (Security headers)
-- ✅ Session-based auth (httpOnly cookies)
-- ✅ XSS Protection (sanitize middleware)
-- ✅ SQL Injection protection (parameterized queries)
-- ✅ CSRF protection
-- ✅ Audit logging لكل العمليات
-
----
-
-## 🌐 النشر على السيرفر
-
-```bash
-# إعداد السيرفر (مرة واحدة)
-chmod +x scripts/setup-server.sh
-sudo bash scripts/setup-server.sh
-
-# رفع المشروع
-scp -r . x2.s6@192.168.68.100:/var/www/html/
-
-# أو عبر Git
-ssh x2.s6@192.168.68.100
-cd /var/www/html && git clone <repo-url> .
-
-# تشغيل
-npm ci --only=production
-pm2 start ecosystem.config.js
-```
-
----
-
-**الإصدار:** 3.0.0 | **الترخيص:** MIT | **اللغة:** العربية RTL
+// Initial log
+logAudit('النظام','system','تشغيل النظام','le-login','بدء تشغيل نظام الأداء المؤسسي v3.0','0.0.0.0');
+</script>
+</body>
+</html>

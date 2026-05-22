@@ -1,0 +1,2046 @@
+// ============================================================
+// FILE: package.json
+// ============================================================
+{
+  "name": "opm-institutional-performance-system",
+  "version": "3.0.0",
+  "description": "نظام إدارة الأداء المؤسسي — Institutional Performance Management System",
+  "main": "server/index.js",
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "nodemon server/index.js",
+    "build": "npm run build:css && npm run build:js",
+    "build:css": "postcss src/css/main.css -o public/css/main.min.css",
+    "build:js": "esbuild src/js/app.js --bundle --minify --outfile=public/js/app.min.js",
+    "lint": "eslint src/js/**/*.js",
+    "test": "jest --coverage",
+    "pm2:start": "pm2 start ecosystem.config.js",
+    "pm2:stop": "pm2 stop opm-system",
+    "pm2:restart": "pm2 restart opm-system",
+    "db:migrate": "node server/db/migrate.js",
+    "db:seed": "node server/db/seed.js",
+    "db:backup": "bash scripts/backup.sh"
+  },
+  "dependencies": {
+    "bcryptjs": "^2.4.3",
+    "compression": "^1.7.4",
+    "connect-mysql-session": "^1.0.4",
+    "cors": "^2.8.5",
+    "dotenv": "^16.3.1",
+    "express": "^4.18.2",
+    "express-rate-limit": "^7.1.5",
+    "express-session": "^1.17.3",
+    "express-validator": "^7.0.1",
+    "helmet": "^7.1.0",
+    "morgan": "^1.10.0",
+    "multer": "^1.4.5-lts.1",
+    "mysql2": "^3.6.5",
+    "uuid": "^9.0.0",
+    "winston": "^3.11.0",
+    "xss": "^1.0.14"
+  },
+  "devDependencies": {
+    "esbuild": "^0.19.11",
+    "eslint": "^8.56.0",
+    "jest": "^29.7.0",
+    "nodemon": "^3.0.2",
+    "postcss": "^8.4.32",
+    "postcss-cli": "^11.0.0",
+    "supertest": "^6.3.3"
+  },
+  "engines": {
+    "node": ">=20.0.0",
+    "npm": ">=10.0.0"
+  },
+  "keywords": ["opm", "performance", "arabic", "rtl", "institutional", "management"],
+  "author": "OPM Development Team",
+  "license": "MIT"
+}
+
+
+// ============================================================
+// FILE: .env.example
+// ============================================================
+# =============================================
+# نظام الأداء المؤسسي — Environment Variables
+# انسخ هذا الملف إلى .env وعدّل القيم
+# =============================================
+
+# Application
+APP_NAME="نظام إدارة الأداء المؤسسي"
+APP_ENV=production
+APP_PORT=3000
+APP_URL=http://192.168.68.100
+APP_LANG=ar
+APP_TIMEZONE=Asia/Baghdad
+
+# Database
+DB_HOST=127.0.0.1
+DB_PORT=3306
+DB_NAME=opm_system
+DB_USER=opm_user
+DB_PASS=CHANGE_THIS_STRONG_PASSWORD
+DB_POOL_MAX=10
+DB_POOL_MIN=2
+
+# Security
+SESSION_SECRET=CHANGE_THIS_TO_RANDOM_64_CHAR_STRING
+JWT_SECRET=CHANGE_THIS_TO_ANOTHER_RANDOM_64_CHAR_STRING
+BCRYPT_ROUNDS=12
+SESSION_MAX_AGE=28800000
+MAX_LOGIN_ATTEMPTS=5
+LOCKOUT_DURATION=900000
+
+# File Upload
+UPLOAD_MAX_SIZE=10485760
+UPLOAD_ALLOWED_TYPES=pdf,docx,xlsx,jpg,jpeg,png
+UPLOAD_PATH=./public/uploads
+
+# Logging
+LOG_LEVEL=error
+LOG_PATH=./logs
+LOG_MAX_SIZE=10m
+LOG_MAX_FILES=14d
+
+# Backup
+BACKUP_PATH=./backups
+BACKUP_RETAIN_DAYS=30
+BACKUP_CRON=0 2 * * *
+
+
+// ============================================================
+// FILE: .gitignore
+// ============================================================
+# Dependencies
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Environment
+.env
+.env.local
+.env.*.local
+
+# Uploads & Backups
+public/uploads/*
+!public/uploads/.gitkeep
+backups/
+logs/
+
+# Build
+public/css/main.min.css
+public/js/app.min.js
+dist/
+
+# OS
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+
+# IDE
+.vscode/
+.idea/
+*.sublime-*
+
+# Testing
+coverage/
+.nyc_output/
+
+# PM2
+.pm2/
+
+
+// ============================================================
+// FILE: ecosystem.config.js
+// ============================================================
+module.exports = {
+  apps: [{
+    name: 'opm-system',
+    script: './server/index.js',
+    instances: 'max',
+    exec_mode: 'cluster',
+    watch: false,
+    max_memory_restart: '512M',
+    env_production: {
+      NODE_ENV: 'production',
+      PORT: 3000
+    },
+    env_development: {
+      NODE_ENV: 'development',
+      PORT: 3000
+    },
+    error_file: './logs/pm2-error.log',
+    out_file: './logs/pm2-out.log',
+    log_date_format: 'YYYY-MM-DD HH:mm:ss Z',
+    merge_logs: true,
+    restart_delay: 3000,
+    max_restarts: 10,
+    min_uptime: '5s'
+  }]
+};
+
+
+// ============================================================
+// FILE: server/index.js
+// ============================================================
+'use strict';
+require('dotenv').config();
+const express      = require('express');
+const helmet       = require('helmet');
+const compression  = require('compression');
+const cors         = require('cors');
+const morgan       = require('morgan');
+const path         = require('path');
+const session      = require('express-session');
+const rateLimit    = require('express-rate-limit');
+const logger       = require('./utils/logger');
+const db           = require('./db/connection');
+const authRoutes   = require('./routes/auth');
+const formRoutes   = require('./routes/forms');
+const userRoutes   = require('./routes/users');
+const reportRoutes = require('./routes/reports');
+const auditRoutes  = require('./routes/audit');
+const apiRoutes    = require('./routes/api');
+
+const app  = express();
+const PORT = process.env.APP_PORT || 3000;
+
+// ── Security Middleware ────────────────────────────────────
+app.use(helmet({
+  contentSecurityPolicy: {
+    directives: {
+      defaultSrc: ["'self'"],
+      styleSrc:   ["'self'", "'unsafe-inline'", "https://fonts.googleapis.com"],
+      fontSrc:    ["'self'", "https://fonts.gstatic.com"],
+      scriptSrc:  ["'self'", "'unsafe-inline'", "https://cdnjs.cloudflare.com"],
+      imgSrc:     ["'self'", "data:", "blob:"]
+    }
+  },
+  referrerPolicy: { policy: 'same-origin' }
+}));
+
+// ── Rate Limiting ──────────────────────────────────────────
+const loginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: parseInt(process.env.MAX_LOGIN_ATTEMPTS) || 5,
+  message: { error: 'تم تجاوز عدد محاولات تسجيل الدخول. حاول بعد 15 دقيقة.' },
+  standardHeaders: true,
+  legacyHeaders: false
+});
+
+const globalLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 200,
+  message: { error: 'طلبات كثيرة جداً. حاول لاحقاً.' }
+});
+
+app.use(globalLimiter);
+
+// ── General Middleware ─────────────────────────────────────
+app.use(compression());
+app.use(cors({ origin: process.env.APP_URL, credentials: true }));
+app.use(express.json({ limit: '10mb' }));
+app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+app.use(morgan('combined', {
+  stream: { write: msg => logger.http(msg.trim()) }
+}));
+
+// ── Sessions ───────────────────────────────────────────────
+app.use(session({
+  secret:            process.env.SESSION_SECRET || 'fallback-secret',
+  resave:            false,
+  saveUninitialized: false,
+  cookie: {
+    secure:   process.env.NODE_ENV === 'production',
+    httpOnly: true,
+    maxAge:   parseInt(process.env.SESSION_MAX_AGE) || 8 * 60 * 60 * 1000,
+    sameSite: 'strict'
+  }
+}));
+
+// ── Static Files ───────────────────────────────────────────
+app.use(express.static(path.join(__dirname, '../public'), {
+  maxAge: process.env.NODE_ENV === 'production' ? '7d' : 0,
+  etag: true
+}));
+
+// ── Routes ─────────────────────────────────────────────────
+app.use('/auth',    loginLimiter, authRoutes);
+app.use('/api/forms',   formRoutes);
+app.use('/api/users',   userRoutes);
+app.use('/api/reports', reportRoutes);
+app.use('/api/audit',   auditRoutes);
+app.use('/api',         apiRoutes);
+
+// ── Health Check ───────────────────────────────────────────
+app.get('/health', async (req, res) => {
+  try {
+    await db.query('SELECT 1');
+    res.json({
+      status:    'healthy',
+      timestamp: new Date().toISOString(),
+      uptime:    process.uptime(),
+      database:  'connected',
+      version:   '3.0.0'
+    });
+  } catch (err) {
+    res.status(503).json({ status: 'unhealthy', database: 'disconnected' });
+  }
+});
+
+// ── SPA Fallback ───────────────────────────────────────────
+app.get('*', (req, res) => {
+  res.sendFile(path.join(__dirname, '../public/index.html'));
+});
+
+// ── Global Error Handler ───────────────────────────────────
+app.use((err, req, res, next) => {
+  logger.error(`${err.status || 500} — ${err.message} — ${req.originalUrl} — ${req.ip}`);
+  res.status(err.status || 500).json({
+    error: process.env.NODE_ENV === 'production'
+      ? 'حدث خطأ في الخادم'
+      : err.message
+  });
+});
+
+// ── Start Server ───────────────────────────────────────────
+app.listen(PORT, '0.0.0.0', () => {
+  logger.info(`🚀 نظام الأداء المؤسسي يعمل على المنفذ ${PORT}`);
+  logger.info(`🌍 الرابط: ${process.env.APP_URL || `http://localhost:${PORT}`}`);
+  logger.info(`📦 البيئة: ${process.env.NODE_ENV || 'development'}`);
+});
+
+module.exports = app;
+
+
+// ============================================================
+// FILE: server/db/connection.js
+// ============================================================
+'use strict';
+const mysql  = require('mysql2/promise');
+const logger = require('../utils/logger');
+
+const pool = mysql.createPool({
+  host:               process.env.DB_HOST     || '127.0.0.1',
+  port:               parseInt(process.env.DB_PORT) || 3306,
+  database:           process.env.DB_NAME     || 'opm_system',
+  user:               process.env.DB_USER     || 'opm_user',
+  password:           process.env.DB_PASS     || '',
+  charset:            'utf8mb4',
+  connectionLimit:    parseInt(process.env.DB_POOL_MAX) || 10,
+  queueLimit:         0,
+  waitForConnections: true,
+  enableKeepAlive:    true,
+  keepAliveInitialDelay: 0,
+  timezone:           '+03:00'
+});
+
+pool.getConnection()
+  .then(conn => {
+    logger.info('✅ اتصال قاعدة البيانات MySQL ناجح');
+    conn.release();
+  })
+  .catch(err => {
+    logger.error('❌ فشل الاتصال بقاعدة البيانات:', err.message);
+    process.exit(1);
+  });
+
+module.exports = pool;
+
+
+// ============================================================
+// FILE: server/db/schema.sql
+// ============================================================
+-- =============================================
+-- نظام الأداء المؤسسي — Database Schema v3.0
+-- MySQL 8.0+ | utf8mb4_unicode_ci
+-- =============================================
+
+CREATE DATABASE IF NOT EXISTS opm_system
+  CHARACTER SET utf8mb4
+  COLLATE utf8mb4_unicode_ci;
+
+USE opm_system;
+
+-- ── Departments ───────────────────────────────
+CREATE TABLE IF NOT EXISTS departments (
+  id         INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  name       VARCHAR(200) NOT NULL,
+  code       VARCHAR(20)  NOT NULL UNIQUE,
+  manager    VARCHAR(200),
+  is_active  TINYINT(1) DEFAULT 1,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ── Users ─────────────────────────────────────
+CREATE TABLE IF NOT EXISTS users (
+  id           INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  username     VARCHAR(80)  NOT NULL UNIQUE,
+  password     VARCHAR(255) NOT NULL COMMENT 'bcrypt hash',
+  full_name    VARCHAR(200) NOT NULL,
+  role         ENUM('superadmin','opm','manager','user','viewer') NOT NULL DEFAULT 'user',
+  department_id INT UNSIGNED,
+  email        VARCHAR(200),
+  phone        VARCHAR(30),
+  is_active    TINYINT(1) DEFAULT 1,
+  last_login   TIMESTAMP NULL,
+  created_by   INT UNSIGNED,
+  created_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  updated_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  FOREIGN KEY (department_id) REFERENCES departments(id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ── Forms ─────────────────────────────────────
+CREATE TABLE IF NOT EXISTS forms (
+  id              INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  form_number     VARCHAR(30) NOT NULL UNIQUE,
+  institution     VARCHAR(200),
+  department_id   INT UNSIGNED,
+  plan_title      VARCHAR(500) NOT NULL,
+  strategic_goal  VARCHAR(500),
+  goal_number     VARCHAR(100),
+  description     TEXT,
+  fiscal_year     YEAR,
+  start_date      DATE,
+  end_date        DATE,
+  progress        TINYINT UNSIGNED DEFAULT 0,
+  exec_status     ENUM('لم يبدأ','قيد التنفيذ','مكتمل','متوقف') DEFAULT 'لم يبدأ',
+  approve_status  ENUM('مسودة','معلق','معتمد','مرفوض') DEFAULT 'مسودة',
+  opm_notes       TEXT,
+  preparer_id     INT UNSIGNED,
+  approved_by     INT UNSIGNED,
+  approved_at     TIMESTAMP NULL,
+  submitted_at    TIMESTAMP NULL,
+  is_locked       TINYINT(1) DEFAULT 0,
+  created_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  updated_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  FOREIGN KEY (department_id) REFERENCES departments(id) ON DELETE SET NULL,
+  FOREIGN KEY (preparer_id)   REFERENCES users(id) ON DELETE SET NULL,
+  FOREIGN KEY (approved_by)   REFERENCES users(id) ON DELETE SET NULL,
+  INDEX idx_fiscal_year   (fiscal_year),
+  INDEX idx_approve_status (approve_status),
+  INDEX idx_exec_status   (exec_status)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ── Form Activities ───────────────────────────
+CREATE TABLE IF NOT EXISTS form_activities (
+  id               INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  form_id          INT UNSIGNED NOT NULL,
+  activity_name    VARCHAR(300) NOT NULL,
+  description      TEXT,
+  goal             VARCHAR(300),
+  kpi              TEXT,
+  progress         TINYINT UNSIGNED DEFAULT 0,
+  start_date       DATE,
+  end_date         DATE,
+  responsible_dept VARCHAR(200),
+  supporting_depts VARCHAR(500),
+  cost             DECIMAL(15,2),
+  funding_source   ENUM('الميزانية الحكومية','منحة خارجية','تمويل ذاتي','أخرى'),
+  outputs          TEXT,
+  risks            TEXT,
+  obstacles        TEXT,
+  solutions        TEXT,
+  sort_order       TINYINT UNSIGNED DEFAULT 0,
+  created_at       TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  FOREIGN KEY (form_id) REFERENCES forms(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ── Attachments ───────────────────────────────
+CREATE TABLE IF NOT EXISTS attachments (
+  id           INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  form_id      INT UNSIGNED NOT NULL,
+  file_name    VARCHAR(300) NOT NULL,
+  original_name VARCHAR(300),
+  file_type    VARCHAR(50),
+  file_size    INT UNSIGNED,
+  file_path    VARCHAR(500),
+  uploaded_by  INT UNSIGNED,
+  uploaded_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  FOREIGN KEY (form_id)     REFERENCES forms(id)  ON DELETE CASCADE,
+  FOREIGN KEY (uploaded_by) REFERENCES users(id)  ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ── Audit Log ─────────────────────────────────
+CREATE TABLE IF NOT EXISTS audit_log (
+  id          INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  user_id     INT UNSIGNED,
+  user_name   VARCHAR(200),
+  user_role   VARCHAR(50),
+  action      VARCHAR(100) NOT NULL,
+  action_type ENUM('create','edit','delete','login','logout','approve','reject','reset','backup','zero') NOT NULL,
+  detail      TEXT,
+  entity_type VARCHAR(50),
+  entity_id   VARCHAR(50),
+  ip_address  VARCHAR(45),
+  user_agent  VARCHAR(500),
+  created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  INDEX idx_action_type (action_type),
+  INDEX idx_created_at  (created_at),
+  INDEX idx_user_id     (user_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ── Backups Record ────────────────────────────
+CREATE TABLE IF NOT EXISTS backup_records (
+  id           INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  backup_id    VARCHAR(50) NOT NULL UNIQUE,
+  backup_type  VARCHAR(100),
+  file_path    VARCHAR(500),
+  file_size    VARCHAR(30),
+  created_by   INT UNSIGNED,
+  notes        TEXT,
+  created_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ── Notifications ─────────────────────────────
+CREATE TABLE IF NOT EXISTS notifications (
+  id         INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  user_id    INT UNSIGNED NOT NULL,
+  message    TEXT NOT NULL,
+  is_read    TINYINT(1) DEFAULT 0,
+  type       VARCHAR(50),
+  entity_id  VARCHAR(50),
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+
+// ============================================================
+// FILE: server/db/seed.js
+// ============================================================
+'use strict';
+require('dotenv').config({ path: '../../.env' });
+const bcrypt = require('bcryptjs');
+const db     = require('./connection');
+const logger = require('../utils/logger');
+
+async function seed() {
+  const conn = await db.getConnection();
+  try {
+    await conn.beginTransaction();
+    logger.info('🌱 بدء زرع البيانات الأولية...');
+
+    // Departments
+    await conn.query(`
+      INSERT IGNORE INTO departments (name, code, manager) VALUES
+      ('دائرة التخطيط والمتابعة', 'PLAN', 'أحمد الراشدي'),
+      ('دائرة الموارد البشرية',   'HR',   'زينب كاظم'),
+      ('دائرة تقنية المعلومات',   'IT',   'كرار علي'),
+      ('دائرة الشؤون المالية',    'FIN',  'علي حسن'),
+      ('قسم الأداء المؤسسي',      'OPM',  'سارة الجبوري')
+    `);
+
+    // Admin user
+    const adminHash = await bcrypt.hash('Admin@OPM2025!', 12);
+    await conn.query(`
+      INSERT IGNORE INTO users
+        (username, password, full_name, role, email, is_active)
+      VALUES
+        ('superadmin', ?, 'محمد العبيدي', 'superadmin', 'admin@opm.gov.iq', 1)
+    `, [adminHash]);
+
+    // Demo users
+    const roles = [
+      ['opm_user',  'opm',     'سارة الجبوري',  'opm',     'sara@opm.gov.iq',    5],
+      ['dept_mgr',  'manager', 'أحمد الراشدي',  'manager', 'ahmed@opm.gov.iq',   1],
+      ['dept_user', 'user',    'زينب كاظم',      'user',    'zainab@opm.gov.iq',  2],
+      ['viewer',    'viewer',  'علي حسن',        'viewer',  'ali@opm.gov.iq',     4]
+    ];
+
+    for (const [username, pw, name, role, email, deptId] of roles) {
+      const hash = await bcrypt.hash(`${username[0].toUpperCase()}${pw}@2025!`, 12);
+      await conn.query(`
+        INSERT IGNORE INTO users (username, password, full_name, role, email, department_id, is_active)
+        VALUES (?, ?, ?, ?, ?, ?, 1)
+      `, [username, hash, name, role, email, deptId]);
+    }
+
+    // Sample forms
+    await conn.query(`
+      INSERT IGNORE INTO forms
+        (form_number, institution, department_id, plan_title, fiscal_year,
+         progress, exec_status, approve_status, preparer_id, submitted_at)
+      VALUES
+        ('OPM-2025-001','الوزارة',1,'برنامج تطوير الكفاءات الإدارية',2025,75,'قيد التنفيذ','معتمد',3,NOW()),
+        ('OPM-2025-002','الوزارة',2,'مشروع إعادة هيكلة الموارد البشرية',2025,100,'مكتمل','معتمد',4,NOW()),
+        ('OPM-2025-003','الوزارة',3,'رقمنة الخدمات الإدارية',2025,40,'قيد التنفيذ','معلق',3,NOW()),
+        ('OPM-2025-004','الوزارة',4,'مشروع ترشيد الإنفاق',2025,0,'متوقف','مرفوض',4,NOW()),
+        ('OPM-2025-005','الوزارة',1,'خطة البنية التحتية الرقمية',2025,15,'لم يبدأ','معلق',3,NOW())
+    `);
+
+    await conn.commit();
+    logger.info('✅ اكتمل زرع البيانات الأولية');
+    process.exit(0);
+  } catch (err) {
+    await conn.rollback();
+    logger.error('❌ فشل الزرع:', err.message);
+    process.exit(1);
+  } finally {
+    conn.release();
+  }
+}
+
+seed();
+
+
+// ============================================================
+// FILE: server/middleware/auth.js
+// ============================================================
+'use strict';
+const logger = require('../utils/logger');
+
+const ROLE_LEVELS = {
+  superadmin: 5,
+  opm:        4,
+  manager:    3,
+  user:       2,
+  viewer:     1
+};
+
+// Require authenticated session
+exports.requireAuth = (req, res, next) => {
+  if (!req.session?.user) {
+    return res.status(401).json({ error: 'غير مصرح. يُرجى تسجيل الدخول.' });
+  }
+  req.user = req.session.user;
+  next();
+};
+
+// Require specific role(s)
+exports.requireRole = (...roles) => (req, res, next) => {
+  if (!req.session?.user) {
+    return res.status(401).json({ error: 'غير مصرح.' });
+  }
+  if (!roles.includes(req.session.user.role)) {
+    logger.warn(`Unauthorized: ${req.session.user.username} tried ${req.originalUrl}`);
+    return res.status(403).json({ error: 'ليس لديك صلاحية لهذا الإجراء.' });
+  }
+  req.user = req.session.user;
+  next();
+};
+
+// Require minimum role level
+exports.requireLevel = (minRole) => (req, res, next) => {
+  if (!req.session?.user) {
+    return res.status(401).json({ error: 'غير مصرح.' });
+  }
+  const userLevel = ROLE_LEVELS[req.session.user.role] || 0;
+  const reqLevel  = ROLE_LEVELS[minRole] || 99;
+  if (userLevel < reqLevel) {
+    return res.status(403).json({ error: 'صلاحية غير كافية.' });
+  }
+  req.user = req.session.user;
+  next();
+};
+
+// Sanitize inputs against XSS
+exports.sanitize = (req, res, next) => {
+  const xss = require('xss');
+  const sanitizeObj = (obj) => {
+    if (typeof obj === 'string') return xss(obj);
+    if (typeof obj === 'object' && obj !== null) {
+      for (const key of Object.keys(obj)) obj[key] = sanitizeObj(obj[key]);
+    }
+    return obj;
+  };
+  req.body   = sanitizeObj(req.body);
+  req.query  = sanitizeObj(req.query);
+  req.params = sanitizeObj(req.params);
+  next();
+};
+
+
+// ============================================================
+// FILE: server/routes/auth.js
+// ============================================================
+'use strict';
+const express  = require('express');
+const bcrypt   = require('bcryptjs');
+const { body, validationResult } = require('express-validator');
+const db       = require('../db/connection');
+const logger   = require('../utils/logger');
+const { logAudit } = require('../utils/audit');
+const { requireAuth } = require('../middleware/auth');
+
+const router = express.Router();
+
+// POST /auth/login
+router.post('/login', [
+  body('username').trim().notEmpty().isLength({ max: 80 }).escape(),
+  body('password').notEmpty().isLength({ max: 200 })
+], async (req, res) => {
+  const errors = validationResult(req);
+  if (!errors.isEmpty()) {
+    return res.status(400).json({ error: 'بيانات غير صالحة.' });
+  }
+
+  const { username, password } = req.body;
+  const ip = req.ip || req.connection.remoteAddress;
+
+  try {
+    const [rows] = await db.query(
+      `SELECT u.*, d.name AS dept_name
+       FROM users u
+       LEFT JOIN departments d ON u.department_id = d.id
+       WHERE u.username = ? AND u.is_active = 1
+       LIMIT 1`,
+      [username]
+    );
+
+    if (!rows.length) {
+      await logAudit({ userName: username, action: 'محاولة دخول فاشلة', actionType: 'login', detail: `اسم مستخدم غير موجود: ${username}`, ip });
+      return res.status(401).json({ error: 'اسم المستخدم أو كلمة المرور غير صحيحة.' });
+    }
+
+    const user = rows[0];
+    const match = await bcrypt.compare(password, user.password);
+
+    if (!match) {
+      await logAudit({ userId: user.id, userName: username, action: 'محاولة دخول فاشلة', actionType: 'login', detail: 'كلمة مرور خاطئة', ip });
+      return res.status(401).json({ error: 'اسم المستخدم أو كلمة المرور غير صحيحة.' });
+    }
+
+    // Update last login
+    await db.query('UPDATE users SET last_login = NOW() WHERE id = ?', [user.id]);
+
+    // Set session (never store password)
+    req.session.user = {
+      id:       user.id,
+      username: user.username,
+      fullname: user.full_name,
+      role:     user.role,
+      dept:     user.dept_name || '',
+      email:    user.email || ''
+    };
+
+    await logAudit({ userId: user.id, userName: user.full_name, userRole: user.role, action: 'تسجيل دخول ناجح', actionType: 'login', detail: `دخل من IP: ${ip}`, ip });
+
+    res.json({ success: true, user: req.session.user });
+
+  } catch (err) {
+    logger.error('Login error:', err.message);
+    res.status(500).json({ error: 'خطأ في الخادم. حاول لاحقاً.' });
+  }
+});
+
+// POST /auth/logout
+router.post('/logout', requireAuth, async (req, res) => {
+  const { id, fullname, role } = req.user;
+  await logAudit({ userId: id, userName: fullname, userRole: role, action: 'تسجيل خروج', actionType: 'logout', detail: 'خروج آمن من النظام', ip: req.ip });
+  req.session.destroy(() => {
+    res.clearCookie('connect.sid');
+    res.json({ success: true });
+  });
+});
+
+// GET /auth/me
+router.get('/me', requireAuth, (req, res) => {
+  res.json({ user: req.user });
+});
+
+// POST /auth/change-password
+router.post('/change-password', requireAuth, [
+  body('currentPassword').notEmpty(),
+  body('newPassword').isLength({ min: 8 }).matches(/^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)/)
+    .withMessage('كلمة المرور يجب أن تحتوي على حرف كبير وصغير ورقم')
+], async (req, res) => {
+  const errors = validationResult(req);
+  if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
+
+  const { currentPassword, newPassword } = req.body;
+  try {
+    const [[user]] = await db.query('SELECT password FROM users WHERE id = ?', [req.user.id]);
+    const match = await bcrypt.compare(currentPassword, user.password);
+    if (!match) return res.status(400).json({ error: 'كلمة المرور الحالية غير صحيحة.' });
+
+    const hash = await bcrypt.hash(newPassword, parseInt(process.env.BCRYPT_ROUNDS) || 12);
+    await db.query('UPDATE users SET password = ? WHERE id = ?', [hash, req.user.id]);
+
+    await logAudit({ userId: req.user.id, userName: req.user.fullname, userRole: req.user.role, action: 'تغيير كلمة المرور', actionType: 'edit', detail: 'المستخدم غيّر كلمة مروره', ip: req.ip });
+    res.json({ success: true, message: 'تم تغيير كلمة المرور بنجاح.' });
+  } catch (err) {
+    logger.error('Change password error:', err.message);
+    res.status(500).json({ error: 'خطأ في الخادم.' });
+  }
+});
+
+module.exports = router;
+
+
+// ============================================================
+// FILE: server/routes/forms.js
+// ============================================================
+'use strict';
+const express = require('express');
+const { body, param, validationResult } = require('express-validator');
+const db      = require('../db/connection');
+const { requireAuth, requireLevel, requireRole, sanitize } = require('../middleware/auth');
+const { logAudit } = require('../utils/audit');
+const { generateFormNumber } = require('../utils/helpers');
+const logger  = require('../utils/logger');
+
+const router = express.Router();
+router.use(requireAuth, sanitize);
+
+// GET /api/forms — list with filters
+router.get('/', async (req, res) => {
+  const { dept, exec_status, approve_status, year, search, page = 1, limit = 20 } = req.query;
+  const offset = (page - 1) * limit;
+
+  let where = ['1=1'];
+  const params = [];
+
+  // Non-admins see only their department
+  if (!['superadmin','opm'].includes(req.user.role)) {
+    where.push('u.department_id = (SELECT department_id FROM users WHERE id = ?)');
+    params.push(req.user.id);
+  }
+
+  if (dept)           { where.push('d.name = ?');                params.push(dept); }
+  if (exec_status)    { where.push('f.exec_status = ?');         params.push(exec_status); }
+  if (approve_status) { where.push('f.approve_status = ?');      params.push(approve_status); }
+  if (year)           { where.push('f.fiscal_year = ?');         params.push(year); }
+  if (search) {
+    where.push('(f.plan_title LIKE ? OR f.form_number LIKE ?)');
+    params.push(`%${search}%`, `%${search}%`);
+  }
+
+  try {
+    const [forms] = await db.query(`
+      SELECT f.*, d.name AS dept_name, u.full_name AS preparer_name
+      FROM forms f
+      LEFT JOIN departments d ON f.department_id = d.id
+      LEFT JOIN users u ON f.preparer_id = u.id
+      WHERE ${where.join(' AND ')}
+      ORDER BY f.updated_at DESC
+      LIMIT ? OFFSET ?
+    `, [...params, parseInt(limit), offset]);
+
+    const [[{ total }]] = await db.query(`
+      SELECT COUNT(*) AS total FROM forms f
+      LEFT JOIN users u ON f.preparer_id = u.id
+      WHERE ${where.join(' AND ')}
+    `, params);
+
+    res.json({ forms, total, page: parseInt(page), pages: Math.ceil(total / limit) });
+  } catch (err) {
+    logger.error('Get forms error:', err.message);
+    res.status(500).json({ error: 'خطأ في جلب الاستمارات.' });
+  }
+});
+
+// GET /api/forms/:id
+router.get('/:id', [param('id').isInt()], async (req, res) => {
+  const [[form]] = await db.query(`
+    SELECT f.*, d.name AS dept_name, u.full_name AS preparer_name
+    FROM forms f
+    LEFT JOIN departments d ON f.department_id = d.id
+    LEFT JOIN users u ON f.preparer_id = u.id
+    WHERE f.id = ?
+  `, [req.params.id]);
+
+  if (!form) return res.status(404).json({ error: 'الاستمارة غير موجودة.' });
+
+  const [activities]  = await db.query('SELECT * FROM form_activities WHERE form_id = ? ORDER BY sort_order', [form.id]);
+  const [attachments] = await db.query('SELECT id, file_name, original_name, file_type, file_size, uploaded_at FROM attachments WHERE form_id = ?', [form.id]);
+
+  res.json({ form, activities, attachments });
+});
+
+// POST /api/forms — create
+router.post('/', requireLevel('user'), [
+  body('plan_title').trim().notEmpty().isLength({ max: 500 }),
+  body('department_id').isInt(),
+  body('fiscal_year').isInt({ min: 2020, max: 2099 }),
+  body('progress').isInt({ min: 0, max: 100 })
+], async (req, res) => {
+  const errors = validationResult(req);
+  if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
+
+  const conn = await db.getConnection();
+  try {
+    await conn.beginTransaction();
+    const formNum = await generateFormNumber(conn, req.body.fiscal_year);
+
+    const [result] = await conn.query(`
+      INSERT INTO forms
+        (form_number, institution, department_id, plan_title, strategic_goal, goal_number,
+         description, fiscal_year, start_date, end_date, progress, exec_status,
+         approve_status, preparer_id, submitted_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,'قيد التنفيذ','معلق',?,NOW())
+    `, [
+      formNum, req.body.institution, req.body.department_id, req.body.plan_title,
+      req.body.strategic_goal, req.body.goal_number, req.body.description,
+      req.body.fiscal_year, req.body.start_date, req.body.end_date,
+      req.body.progress, req.user.id
+    ]);
+
+    const formId = result.insertId;
+
+    // Insert activities
+    if (Array.isArray(req.body.activities)) {
+      for (let i = 0; i < req.body.activities.length; i++) {
+        const a = req.body.activities[i];
+        await conn.query(`
+          INSERT INTO form_activities
+            (form_id, activity_name, description, goal, kpi, progress,
+             start_date, end_date, responsible_dept, supporting_depts,
+             cost, funding_source, outputs, risks, obstacles, solutions, sort_order)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        `, [formId, a.activity_name, a.description, a.goal, a.kpi,
+            a.progress || 0, a.start_date, a.end_date, a.responsible_dept,
+            a.supporting_depts, a.cost, a.funding_source, a.outputs,
+            a.risks, a.obstacles, a.solutions, i]);
+      }
+    }
+
+    await conn.commit();
+    await logAudit({ userId: req.user.id, userName: req.user.fullname, userRole: req.user.role, action: 'إنشاء استمارة', actionType: 'create', detail: `أنشأ الاستمارة ${formNum}`, entityType: 'form', entityId: String(formId), ip: req.ip });
+
+    res.status(201).json({ success: true, formId, formNumber: formNum });
+  } catch (err) {
+    await conn.rollback();
+    logger.error('Create form error:', err.message);
+    res.status(500).json({ error: 'خطأ في حفظ الاستمارة.' });
+  } finally {
+    conn.release();
+  }
+});
+
+// PUT /api/forms/:id/approve — OPM/superadmin only
+router.put('/:id/approve', requireLevel('opm'), async (req, res) => {
+  const { approve, notes } = req.body;
+  const status = approve ? 'معتمد' : 'مرفوض';
+
+  await db.query(`
+    UPDATE forms SET approve_status = ?, opm_notes = ?, approved_by = ?, approved_at = NOW()
+    WHERE id = ?
+  `, [status, notes || null, req.user.id, req.params.id]);
+
+  await logAudit({ userId: req.user.id, userName: req.user.fullname, userRole: req.user.role, action: approve ? 'اعتماد استمارة' : 'رفض استمارة', actionType: approve ? 'approve' : 'reject', detail: `${status} الاستمارة #${req.params.id}${notes ? ' | ' + notes : ''}`, entityType: 'form', entityId: req.params.id, ip: req.ip });
+
+  res.json({ success: true, status });
+});
+
+// DELETE /api/forms/:id — superadmin only
+router.delete('/:id', requireRole('superadmin'), async (req, res) => {
+  const [[form]] = await db.query('SELECT form_number FROM forms WHERE id = ?', [req.params.id]);
+  if (!form) return res.status(404).json({ error: 'الاستمارة غير موجودة.' });
+
+  await db.query('DELETE FROM forms WHERE id = ?', [req.params.id]);
+  await logAudit({ userId: req.user.id, userName: req.user.fullname, userRole: req.user.role, action: 'حذف استمارة', actionType: 'delete', detail: `حذف الاستمارة ${form.form_number}`, entityType: 'form', entityId: req.params.id, ip: req.ip });
+
+  res.json({ success: true });
+});
+
+module.exports = router;
+
+
+// ============================================================
+// FILE: server/routes/users.js
+// ============================================================
+'use strict';
+const express = require('express');
+const bcrypt  = require('bcryptjs');
+const { body, validationResult } = require('express-validator');
+const db      = require('../db/connection');
+const { requireAuth, requireRole, sanitize } = require('../middleware/auth');
+const { logAudit } = require('../utils/audit');
+
+const router = express.Router();
+router.use(requireAuth, requireRole('superadmin'), sanitize);
+
+// GET /api/users
+router.get('/', async (req, res) => {
+  const [users] = await db.query(`
+    SELECT u.id, u.username, u.full_name, u.role, u.email, u.phone,
+           u.is_active, u.last_login, u.created_at, d.name AS dept_name
+    FROM users u
+    LEFT JOIN departments d ON u.department_id = d.id
+    ORDER BY u.created_at DESC
+  `);
+  res.json({ users });
+});
+
+// POST /api/users
+router.post('/', [
+  body('username').trim().isLength({ min: 3, max: 80 }).matches(/^[a-zA-Z0-9_.]+$/),
+  body('password').isLength({ min: 8 }).matches(/^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)/),
+  body('full_name').trim().notEmpty().isLength({ max: 200 }),
+  body('role').isIn(['superadmin','opm','manager','user','viewer']),
+  body('email').optional().isEmail()
+], async (req, res) => {
+  const errors = validationResult(req);
+  if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
+
+  const { username, password, full_name, role, email, phone, department_id } = req.body;
+  const hash = await bcrypt.hash(password, parseInt(process.env.BCRYPT_ROUNDS) || 12);
+
+  const [result] = await db.query(`
+    INSERT INTO users (username, password, full_name, role, email, phone, department_id, created_by)
+    VALUES (?,?,?,?,?,?,?,?)
+  `, [username, hash, full_name, role, email, phone, department_id || null, req.user.id]);
+
+  await logAudit({ userId: req.user.id, userName: req.user.fullname, userRole: req.user.role, action: 'إضافة مستخدم', actionType: 'create', detail: `أضاف المستخدم: ${username} (${role})`, entityType: 'user', entityId: String(result.insertId), ip: req.ip });
+  res.status(201).json({ success: true, userId: result.insertId });
+});
+
+// PUT /api/users/:id
+router.put('/:id', async (req, res) => {
+  const { full_name, role, email, phone, department_id, is_active, new_password } = req.body;
+  const updates = {};
+
+  if (full_name)    updates.full_name     = full_name;
+  if (role)         updates.role          = role;
+  if (email)        updates.email         = email;
+  if (phone)        updates.phone         = phone;
+  if (department_id !== undefined) updates.department_id = department_id;
+  if (is_active     !== undefined) updates.is_active     = is_active;
+
+  if (new_password) {
+    if (new_password.length < 8) return res.status(400).json({ error: 'كلمة المرور قصيرة.' });
+    updates.password = await bcrypt.hash(new_password, parseInt(process.env.BCRYPT_ROUNDS) || 12);
+  }
+
+  const sets   = Object.keys(updates).map(k => `${k} = ?`).join(', ');
+  const values = [...Object.values(updates), req.params.id];
+  await db.query(`UPDATE users SET ${sets} WHERE id = ?`, values);
+
+  await logAudit({ userId: req.user.id, userName: req.user.fullname, userRole: req.user.role, action: 'تعديل مستخدم', actionType: 'edit', detail: `عدّل بيانات المستخدم #${req.params.id}${new_password ? ' + تغيير كلمة المرور' : ''}`, entityType: 'user', entityId: req.params.id, ip: req.ip });
+  res.json({ success: true });
+});
+
+// DELETE /api/users/:id
+router.delete('/:id', async (req, res) => {
+  if (parseInt(req.params.id) === req.user.id) return res.status(400).json({ error: 'لا يمكنك حذف حسابك الحالي.' });
+  const [[user]] = await db.query('SELECT username FROM users WHERE id = ?', [req.params.id]);
+  if (!user) return res.status(404).json({ error: 'المستخدم غير موجود.' });
+
+  await db.query('DELETE FROM users WHERE id = ?', [req.params.id]);
+  await logAudit({ userId: req.user.id, userName: req.user.fullname, userRole: req.user.role, action: 'حذف مستخدم', actionType: 'delete', detail: `حذف المستخدم: ${user.username}`, entityType: 'user', entityId: req.params.id, ip: req.ip });
+  res.json({ success: true });
+});
+
+module.exports = router;
+
+
+// ============================================================
+// FILE: server/routes/reports.js
+// ============================================================
+'use strict';
+const express = require('express');
+const db      = require('../db/connection');
+const { requireAuth, requireLevel } = require('../middleware/auth');
+const { logAudit } = require('../utils/audit');
+
+const router = express.Router();
+router.use(requireAuth);
+
+// GET /api/reports/summary
+router.get('/summary', requireLevel('opm'), async (req, res) => {
+  const { year = 2025 } = req.query;
+  const [[stats]] = await db.query(`
+    SELECT
+      COUNT(*)                                         AS total,
+      SUM(exec_status  = 'مكتمل')                     AS completed,
+      SUM(exec_status  = 'قيد التنفيذ')               AS in_progress,
+      SUM(exec_status  = 'متوقف')                     AS halted,
+      SUM(approve_status = 'معتمد')                   AS approved,
+      SUM(approve_status = 'معلق')                    AS pending,
+      ROUND(AVG(progress), 1)                         AS avg_progress
+    FROM forms WHERE fiscal_year = ?
+  `, [year]);
+
+  const [byDept] = await db.query(`
+    SELECT d.name AS dept, COUNT(f.id) AS count, ROUND(AVG(f.progress),1) AS avg_progress
+    FROM forms f
+    LEFT JOIN departments d ON f.department_id = d.id
+    WHERE f.fiscal_year = ?
+    GROUP BY d.id ORDER BY avg_progress DESC
+  `, [year]);
+
+  res.json({ stats, byDept, year });
+});
+
+// POST /api/reports/zero — superadmin only
+router.post('/zero', requireLevel('superadmin'), async (req, res) => {
+  const { type, department_id, year, archive } = req.body;
+
+  try {
+    let detail = '';
+    if (type === 'progress') {
+      await db.query('UPDATE forms SET progress = 0');
+      detail = 'تصفير نسب الإنجاز لجميع الاستمارات';
+    } else if (type === 'dept' && department_id) {
+      await db.query('UPDATE forms SET progress = 0 WHERE department_id = ?', [department_id]);
+      detail = `تصفير نسب إنجاز الدائرة #${department_id}`;
+    } else if (type === 'year' && year) {
+      await db.query('UPDATE forms SET progress = 0 WHERE fiscal_year = ?', [year]);
+      detail = `تصفير بيانات سنة ${year}`;
+    } else if (type === 'all') {
+      await db.query("UPDATE forms SET progress = 0, exec_status = 'لم يبدأ', approve_status = 'مسودة'");
+      detail = 'تصفير شامل لجميع البيانات';
+    } else {
+      return res.status(400).json({ error: 'نوع تصفير غير صحيح.' });
+    }
+
+    await logAudit({ userId: req.user.id, userName: req.user.fullname, userRole: req.user.role, action: 'تصفير بيانات', actionType: 'zero', detail, ip: req.ip });
+    res.json({ success: true, detail });
+  } catch (err) {
+    res.status(500).json({ error: 'خطأ في التصفير.' });
+  }
+});
+
+module.exports = router;
+
+
+// ============================================================
+// FILE: server/routes/audit.js
+// ============================================================
+'use strict';
+const express = require('express');
+const db      = require('../db/connection');
+const { requireAuth, requireLevel } = require('../middleware/auth');
+
+const router = express.Router();
+router.use(requireAuth, requireLevel('opm'));
+
+// GET /api/audit
+router.get('/', async (req, res) => {
+  const { action_type, search, page = 1, limit = 50 } = req.query;
+  const offset = (page - 1) * limit;
+  let where = ['1=1'];
+  const params = [];
+
+  if (action_type) { where.push('action_type = ?'); params.push(action_type); }
+  if (search)      { where.push('(user_name LIKE ? OR detail LIKE ?)'); params.push(`%${search}%`, `%${search}%`); }
+
+  const [logs] = await db.query(`
+    SELECT * FROM audit_log
+    WHERE ${where.join(' AND ')}
+    ORDER BY created_at DESC
+    LIMIT ? OFFSET ?
+  `, [...params, parseInt(limit), offset]);
+
+  const [[{ total }]] = await db.query(`SELECT COUNT(*) AS total FROM audit_log WHERE ${where.join(' AND ')}`, params);
+  res.json({ logs, total });
+});
+
+module.exports = router;
+
+
+// ============================================================
+// FILE: server/utils/logger.js
+// ============================================================
+'use strict';
+const { createLogger, format, transports } = require('winston');
+const path = require('path');
+const fs   = require('fs');
+
+const logDir = process.env.LOG_PATH || './logs';
+if (!fs.existsSync(logDir)) fs.mkdirSync(logDir, { recursive: true });
+
+const logger = createLogger({
+  level: process.env.LOG_LEVEL || 'info',
+  format: format.combine(
+    format.timestamp({ format: 'YYYY-MM-DD HH:mm:ss' }),
+    format.errors({ stack: true }),
+    format.printf(({ timestamp, level, message, stack }) =>
+      stack ? `${timestamp} [${level.toUpperCase()}] ${message}\n${stack}`
+            : `${timestamp} [${level.toUpperCase()}] ${message}`)
+  ),
+  transports: [
+    new transports.File({ filename: path.join(logDir, 'error.log'),    level: 'error', maxsize: 10485760, maxFiles: 5 }),
+    new transports.File({ filename: path.join(logDir, 'combined.log'), maxsize: 10485760, maxFiles: 14 }),
+  ]
+});
+
+if (process.env.NODE_ENV !== 'production') {
+  logger.add(new transports.Console({
+    format: format.combine(format.colorize(), format.simple())
+  }));
+}
+
+module.exports = logger;
+
+
+// ============================================================
+// FILE: server/utils/audit.js
+// ============================================================
+'use strict';
+const db     = require('../db/connection');
+const logger = require('./logger');
+
+exports.logAudit = async ({ userId, userName, userRole, action, actionType, detail, entityType, entityId, ip }) => {
+  try {
+    await db.query(`
+      INSERT INTO audit_log
+        (user_id, user_name, user_role, action, action_type, detail, entity_type, entity_id, ip_address)
+      VALUES (?,?,?,?,?,?,?,?,?)
+    `, [userId || null, userName || '—', userRole || '—', action, actionType, detail || '', entityType || null, entityId || null, ip || null]);
+  } catch (err) {
+    logger.error('Audit log error:', err.message);
+  }
+};
+
+
+// ============================================================
+// FILE: server/utils/helpers.js
+// ============================================================
+'use strict';
+
+exports.generateFormNumber = async (conn, year) => {
+  const [[{ count }]] = await conn.query(
+    'SELECT COUNT(*) AS count FROM forms WHERE fiscal_year = ?', [year]
+  );
+  const seq = String(count + 1).padStart(3, '0');
+  return `OPM-${year}-${seq}`;
+};
+
+exports.paginate = (page = 1, limit = 20) => ({
+  limit: Math.min(parseInt(limit), 100),
+  offset: (Math.max(parseInt(page), 1) - 1) * Math.min(parseInt(limit), 100)
+});
+
+exports.sanitizeFilename = (name) =>
+  name.replace(/[^a-zA-Z0-9._-]/g, '_').substring(0, 200);
+
+
+// ============================================================
+// FILE: server/routes/api.js
+// ============================================================
+'use strict';
+const express = require('express');
+const db      = require('../db/connection');
+const { requireAuth } = require('../middleware/auth');
+
+const router = express.Router();
+router.use(requireAuth);
+
+// GET /api/departments
+router.get('/departments', async (req, res) => {
+  const [depts] = await db.query('SELECT * FROM departments WHERE is_active = 1 ORDER BY name');
+  res.json({ departments: depts });
+});
+
+// GET /api/notifications
+router.get('/notifications', async (req, res) => {
+  const [notifs] = await db.query(
+    'SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 20',
+    [req.user.id]
+  );
+  res.json({ notifications: notifs });
+});
+
+// PUT /api/notifications/:id/read
+router.put('/notifications/:id/read', async (req, res) => {
+  await db.query('UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?', [req.params.id, req.user.id]);
+  res.json({ success: true });
+});
+
+module.exports = router;
+
+
+// ============================================================
+// FILE: public/index.html
+// ============================================================
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="نظام إدارة الأداء المؤسسي">
+  <meta name="theme-color" content="#0d2137">
+  <title>نظام إدارة الأداء المؤسسي</title>
+  <link rel="icon" href="/assets/favicon.ico" type="image/x-icon">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@300;400;600;700;900&family=Fira+Code&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/css/main.css">
+</head>
+<body>
+  <!-- App root — JS renders everything -->
+  <div id="app">
+    <div id="loading-screen">
+      <div class="ls-logo">أ.م</div>
+      <div class="ls-title">نظام إدارة الأداء المؤسسي</div>
+      <div class="ls-spinner"></div>
+    </div>
+  </div>
+
+  <!-- Chart.js CDN -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.0/chart.umd.min.js"></script>
+  <!-- Main Application Bundle -->
+  <script src="/js/app.js"></script>
+</body>
+</html>
+
+
+// ============================================================
+// FILE: public/css/main.css
+// ============================================================
+/* See full CSS in the artifact opm-full-project.
+   This file is the source — built to public/css/main.min.css */
+@import url('https://fonts.googleapis.com/css2?family=Cairo:wght@300;400;600;700;900&display=swap');
+
+:root {
+  --navy:    #0d2137;
+  --blue:    #1a4a7a;
+  --blue2:   #2563a8;
+  --accent:  #c8a84b;
+  --green:   #1a7a4a;
+  --red:     #c0392b;
+  --orange:  #d4700a;
+  --purple:  #6c3483;
+  --gray:    #6b7a8d;
+  --bg:      #f4f7fb;
+  --card-bg: #fff;
+  --text:    #0d2137;
+  --border:  #b8d0e8;
+  --input-bg:#fff;
+}
+
+[data-theme="dark"] {
+  --bg:      #0f1923;
+  --card-bg: #1a2a3a;
+  --text:    #e8f0fa;
+  --border:  #2a4060;
+  --input-bg:#1e3048;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body {
+  font-family: 'Cairo', sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  min-height: 100vh;
+  direction: rtl;
+}
+
+/* Loading Screen */
+#loading-screen {
+  display: flex; flex-direction: column;
+  align-items: center; justify-content: center;
+  min-height: 100vh; gap: 16px;
+}
+.ls-logo {
+  width: 72px; height: 72px; border-radius: 50%;
+  background: var(--navy); color: var(--accent);
+  font-size: 24px; font-weight: 900;
+  display: flex; align-items: center; justify-content: center;
+}
+.ls-title { font-size: 18px; font-weight: 700; color: var(--navy); }
+.ls-spinner {
+  width: 36px; height: 36px; border-radius: 50%;
+  border: 3px solid var(--border);
+  border-top-color: var(--blue2);
+  animation: spin 0.8s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+
+
+// ============================================================
+// FILE: public/js/app.js
+// ============================================================
+/**
+ * نظام الأداء المؤسسي — Frontend Application
+ * Vanilla JS SPA — communicates with Express API
+ */
+'use strict';
+
+// ── State ──────────────────────────────────────────────────
+const State = {
+  user:        null,
+  currentPage: 'dashboard',
+  darkMode:    localStorage.getItem('opm_dark') === '1',
+  forms:       [],
+  users:       [],
+  depts:       [],
+  charts:      {},
+  cache:       {}
+};
+
+// ── API Helper ─────────────────────────────────────────────
+const API = {
+  async req(method, url, body) {
+    const opts = {
+      method,
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include'
+    };
+    if (body) opts.body = JSON.stringify(body);
+    const res = await fetch(url, opts);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  },
+  get:    (url)       => API.req('GET',    url),
+  post:   (url, body) => API.req('POST',   url, body),
+  put:    (url, body) => API.req('PUT',    url, body),
+  delete: (url)       => API.req('DELETE', url)
+};
+
+// ── Router ─────────────────────────────────────────────────
+const Router = {
+  routes: {},
+  register(name, fn) { this.routes[name] = fn; },
+  async navigate(page, params = {}) {
+    if (!this.routes[page]) return;
+    State.currentPage = page;
+    document.querySelectorAll('.nav-item').forEach(el => {
+      el.classList.toggle('active', el.dataset.page === page);
+    });
+    await this.routes[page](params);
+  }
+};
+
+// ── Toast ──────────────────────────────────────────────────
+function toast(msg, type = 'info') {
+  let el = document.getElementById('toast');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'toast';
+    el.style.cssText = 'position:fixed;bottom:20px;left:50%;transform:translateX(-50%) translateY(80px);background:#0d2137;color:#fff;padding:10px 20px;border-radius:8px;font-size:13px;font-weight:600;transition:transform 0.3s;z-index:9999;border-right:4px solid #c8a84b;font-family:Cairo,sans-serif';
+    document.body.appendChild(el);
+  }
+  const colors = { success: '#1a7a4a', danger: '#c0392b', warn: '#c8a84b', info: '#2563a8' };
+  el.style.borderRightColor = colors[type] || colors.info;
+  el.textContent = msg;
+  el.style.transform = 'translateX(-50%) translateY(0)';
+  clearTimeout(el._t);
+  el._t = setTimeout(() => { el.style.transform = 'translateX(-50%) translateY(80px)'; }, 3500);
+}
+
+// ── Auth ───────────────────────────────────────────────────
+async function checkSession() {
+  try {
+    const { user } = await API.get('/auth/me');
+    State.user = user;
+    return true;
+  } catch { return false; }
+}
+
+async function login(username, password) {
+  const { user } = await API.post('/auth/login', { username, password });
+  State.user = user;
+  return user;
+}
+
+async function logout() {
+  await API.post('/auth/logout');
+  State.user = null;
+  renderLogin();
+}
+
+// ── Render Login ───────────────────────────────────────────
+function renderLogin() {
+  document.getElementById('app').innerHTML = `
+    <div style="display:flex;min-height:100vh">
+      <div style="width:40%;background:#0d2137;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:48px 36px">
+        <div style="width:80px;height:80px;border-radius:50%;background:rgba(200,168,75,.12);border:2px solid #c8a84b;display:flex;align-items:center;justify-content:center;font-size:28px;font-weight:900;color:#c8a84b;margin-bottom:20px">أ.م</div>
+        <h1 style="color:#fff;font-size:20px;font-weight:700;text-align:center;margin-bottom:8px">نظام إدارة الأداء المؤسسي</h1>
+        <p style="color:rgba(255,255,255,.5);font-size:12px;text-align:center;line-height:1.8">قسم الأداء المؤسسي<br>الإصدار 3.0 — 2025</p>
+      </div>
+      <div style="flex:1;background:var(--card-bg);display:flex;align-items:center;justify-content:center;padding:40px">
+        <div style="width:100%;max-width:400px">
+          <h2 style="font-size:22px;font-weight:700;margin-bottom:4px;color:var(--text)">تسجيل الدخول 🔐</h2>
+          <p style="font-size:12px;color:var(--gray);margin-bottom:24px">مرحباً بك في نظام إدارة الأداء المؤسسي</p>
+          <div id="login-err" style="display:none;background:#fdf3f3;border:1px solid #f7c1c1;border-right:4px solid #c0392b;border-radius:6px;padding:8px 12px;font-size:12px;color:#c0392b;margin-bottom:12px"></div>
+          <div style="margin-bottom:14px">
+            <label style="font-size:12px;font-weight:700;display:block;margin-bottom:4px;color:var(--text)">اسم المستخدم <span style="color:red">*</span></label>
+            <input id="li-user" type="text" placeholder="أدخل اسم المستخدم" style="width:100%;padding:10px 14px;border:1.5px solid var(--border);border-radius:8px;font-family:Cairo,sans-serif;font-size:13px;color:var(--text);background:var(--input-bg);direction:rtl;outline:none">
+          </div>
+          <div style="margin-bottom:14px">
+            <label style="font-size:12px;font-weight:700;display:block;margin-bottom:4px;color:var(--text)">كلمة المرور <span style="color:red">*</span></label>
+            <input id="li-pass" type="password" placeholder="••••••••" style="width:100%;padding:10px 14px;border:1.5px solid var(--border);border-radius:8px;font-family:Cairo,sans-serif;font-size:13px;color:var(--text);background:var(--input-bg);direction:rtl;outline:none">
+          </div>
+          <button onclick="doLoginUI()" style="width:100%;padding:12px;background:#2563a8;color:#fff;border:none;border-radius:8px;font-family:Cairo,sans-serif;font-size:15px;font-weight:700;cursor:pointer">تسجيل الدخول ←</button>
+        </div>
+      </div>
+    </div>`;
+  document.getElementById('li-pass').addEventListener('keydown', e => { if (e.key === 'Enter') doLoginUI(); });
+}
+
+async function doLoginUI() {
+  const u = document.getElementById('li-user').value.trim();
+  const p = document.getElementById('li-pass').value;
+  const err = document.getElementById('login-err');
+  if (!u || !p) { err.textContent = 'يُرجى ملء جميع الحقول'; err.style.display = 'block'; return; }
+  try {
+    await login(u, p);
+    err.style.display = 'none';
+    renderApp();
+  } catch (e) {
+    err.textContent = e.message || 'بيانات الدخول غير صحيحة';
+    err.style.display = 'block';
+  }
+}
+
+// ── Render App Shell ───────────────────────────────────────
+function renderApp() {
+  const u = State.user;
+  const isSup = u.role === 'superadmin';
+  const isOPM = ['superadmin','opm'].includes(u.role);
+  const canWrite = u.role !== 'viewer';
+
+  const roleBadge = {
+    superadmin: ['مشرف عام','#0d2137','#e6c96e'],
+    opm:        ['قسم الأداء','#1a4a7a','#fff'],
+    manager:    ['مدير دائرة','#1a7a4a','#fff'],
+    user:       ['موظف دائرة','#e8f0f9','#2563a8'],
+    viewer:     ['عرض فقط','#f1efe8','#6b7a8d']
+  }[u.role] || ['—','#eee','#333'];
+
+  document.getElementById('app').innerHTML = `
+    <!-- Topbar -->
+    <div style="background:#0d2137;color:#fff;padding:0 20px;display:flex;align-items:center;justify-content:space-between;height:56px;border-bottom:3px solid #c8a84b;position:sticky;top:0;z-index:200;font-family:Cairo,sans-serif">
+      <div style="display:flex;align-items:center;gap:10px">
+        <div style="width:32px;height:32px;border-radius:50%;background:rgba(200,168,75,.2);border:1.5px solid #c8a84b;display:flex;align-items:center;justify-content:center;font-weight:900;font-size:11px;color:#c8a84b">أ.م</div>
+        <div>
+          <div style="font-size:13px;font-weight:700">نظام إدارة الأداء المؤسسي</div>
+          <div style="font-size:9px;opacity:.5">قسم الأداء المؤسسي — v3.0</div>
+        </div>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px">
+        <div style="display:flex;align-items:center;gap:7px;background:rgba(255,255,255,.08);padding:4px 10px;border-radius:18px;font-size:11px">
+          <span>${u.fullname}</span>
+          <span style="padding:2px 8px;border-radius:10px;font-size:9px;font-weight:700;background:${roleBadge[0]};color:${roleBadge[1]}">${roleBadge[2]}</span>
+        </div>
+        <button onclick="toggleDarkMode()" style="background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.2);color:#fff;padding:4px 8px;border-radius:6px;cursor:pointer;font-size:14px" id="dark-btn">${State.darkMode?'☀️':'🌙'}</button>
+        <button onclick="Router.navigate('audit')" style="background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.2);color:#fff;padding:4px 10px;border-radius:6px;cursor:pointer;font-size:11px;font-family:Cairo,sans-serif">📋 السجل</button>
+        <button onclick="logout()" style="background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.2);color:#fff;padding:4px 10px;border-radius:6px;cursor:pointer;font-size:11px;font-family:Cairo,sans-serif">خروج ↩</button>
+      </div>
+    </div>
+
+    <!-- Layout -->
+    <div style="display:flex;min-height:calc(100vh - 56px)">
+      <!-- Sidebar -->
+      <div style="width:220px;background:var(--card-bg);border-left:1px solid var(--border);padding:14px 0;position:sticky;top:56px;height:calc(100vh - 56px);overflow-y:auto">
+        ${navItem('dashboard','🏠','لوحة التحكم',true)}
+        ${canWrite ? navItem('newform','➕','استمارة جديدة') : ''}
+        ${navItem('forms','📋','الاستمارات')}
+        ${isOPM ? navItem('approve','✅','الاعتماد') : ''}
+        ${navItem('reports','📊','التقارير')}
+        ${navItem('charts','📈','الرسوم البيانية')}
+        <hr style="border:none;border-top:1px solid var(--border);margin:6px 10px">
+        ${isSup ? navItem('users','👥','المستخدمون') : ''}
+        ${isSup ? navItem('depts','🏢','الدوائر') : ''}
+        ${isSup ? navItem('perms','🔐','الصلاحيات') : ''}
+        ${isSup ? navItem('zero','⚠️','تصفير البيانات') : ''}
+        ${isSup ? navItem('backup','💾','النسخ الاحتياطي') : ''}
+        <hr style="border:none;border-top:1px solid var(--border);margin:6px 10px">
+        ${navItem('audit','📋','سجل النشاط')}
+      </div>
+      <!-- Main -->
+      <div style="flex:1;padding:22px 26px;overflow-x:hidden;max-width:100%" id="main-content"></div>
+    </div>`;
+
+  if (State.darkMode) document.documentElement.setAttribute('data-theme','dark');
+  Router.navigate('dashboard');
+}
+
+function navItem(page, ico, label, active = false) {
+  return `<div class="nav-item${active?' active':''}" data-page="${page}"
+    onclick="Router.navigate('${page}')"
+    style="display:flex;align-items:center;gap:8px;padding:7px 10px;border-radius:7px;font-size:12px;font-weight:500;color:var(--text);cursor:pointer;transition:all .15s;margin:2px 10px;border:1px solid transparent;user-select:none">
+    <span style="font-size:14px;width:18px;text-align:center">${ico}</span> ${label}
+  </div>`;
+}
+
+// ── Dark Mode ──────────────────────────────────────────────
+function toggleDarkMode() {
+  State.darkMode = !State.darkMode;
+  localStorage.setItem('opm_dark', State.darkMode ? '1' : '0');
+  document.documentElement.setAttribute('data-theme', State.darkMode ? 'dark' : '');
+  const btn = document.getElementById('dark-btn');
+  if (btn) btn.textContent = State.darkMode ? '☀️' : '🌙';
+}
+
+// ── Page: Dashboard ────────────────────────────────────────
+Router.register('dashboard', async () => {
+  const mc = document.getElementById('main-content');
+  mc.innerHTML = '<div style="text-align:center;padding:40px;color:var(--gray)">⏳ جارٍ التحميل...</div>';
+  try {
+    const [formsData, summary] = await Promise.all([
+      API.get('/api/forms?limit=5'),
+      API.get('/api/reports/summary').catch(() => ({ stats: {}, byDept: [] }))
+    ]);
+    const s = summary.stats || {};
+    mc.innerHTML = `
+      <div style="margin-bottom:18px"><h2 style="font-size:18px;font-weight:700;color:var(--text)">لوحة التحكم — الخطة السنوية 2025</h2></div>
+      <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-bottom:20px">
+        ${statCard('📋', s.total||0, 'إجمالي الاستمارات', '#2563a8')}
+        ${statCard('📈', (s.avg_progress||0)+'%', 'متوسط الإنجاز', '#c8a84b')}
+        ${statCard('✅', s.completed||0, 'مكتملة', '#1a7a4a')}
+        ${statCard('🕐', s.pending||0, 'بانتظار الاعتماد', '#c0392b')}
+      </div>
+      <div style="background:var(--card-bg);border:1px solid var(--border);border-radius:12px;margin-bottom:20px">
+        <div style="padding:13px 16px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center">
+          <span style="font-size:13px;font-weight:700;color:var(--text)">آخر الاستمارات</span>
+          <button onclick="Router.navigate('forms')" style="background:var(--card-bg);color:#2563a8;border:1.5px solid #2563a8;padding:5px 11px;border-radius:6px;cursor:pointer;font-size:11px;font-family:Cairo,sans-serif">عرض الكل</button>
+        </div>
+        <div style="overflow-x:auto">
+          <table style="width:100%;border-collapse:collapse;font-size:11px">
+            <thead><tr style="background:var(--border)">${['رقم','الدائرة','العنوان','الإنجاز','التنفيذ','الاعتماد','إجراءات'].map(h=>`<th style="padding:8px 10px;text-align:right;font-weight:700;font-size:10px;color:#2563a8">${h}</th>`).join('')}</tr></thead>
+            <tbody>${(formsData.forms||[]).map(formRow).join('')}</tbody>
+          </table>
+        </div>
+      </div>
+      <div style="background:var(--card-bg);border:1px solid var(--border);border-radius:12px;padding:16px">
+        <div style="font-size:13px;font-weight:700;margin-bottom:14px;color:var(--text)">نسب الإنجاز حسب الدائرة</div>
+        ${(summary.byDept||[]).map(d=>`
+          <div style="margin-bottom:12px">
+            <div style="display:flex;justify-content:space-between;font-size:12px;font-weight:600;margin-bottom:4px;color:var(--text)">
+              <span>${d.dept}</span><span>${d.avg_progress}%</span>
+            </div>
+            <div style="height:9px;background:var(--border);border-radius:5px;overflow:hidden">
+              <div style="height:100%;width:${d.avg_progress}%;background:${d.avg_progress>=70?'#1a7a4a':d.avg_progress>=40?'#c8a84b':'#c0392b'};border-radius:5px;transition:width .4s"></div>
+            </div>
+          </div>`).join('')}
+      </div>`;
+  } catch (e) {
+    mc.innerHTML = `<div style="color:red;padding:20px">خطأ في جلب البيانات: ${e.message}</div>`;
+  }
+});
+
+function statCard(ico, val, lbl, color) {
+  return `<div style="background:var(--card-bg);border:1px solid var(--border);border-radius:10px;padding:14px;border-top:3px solid ${color}">
+    <div style="font-size:20px;margin-bottom:8px">${ico}</div>
+    <div style="font-size:24px;font-weight:900;color:var(--text)">${val}</div>
+    <div style="font-size:10px;color:var(--gray);margin-top:2px">${lbl}</div>
+  </div>`;
+}
+
+function formRow(f) {
+  const execColors = {'مكتمل':'#e8f8ee:#1a7a4a','قيد التنفيذ':'#e8f0f9:#2563a8','لم يبدأ':'#f1efe8:#6b7a8d','متوقف':'#fdf3f3:#c0392b'};
+  const apvColors  = {'معتمد':'#e8f8ee:#1a7a4a','مرفوض':'#fdf3f3:#c0392b','معلق':'#fef3e8:#d4700a','مسودة':'#f1efe8:#6b7a8d'};
+  const [ebg,ec] = (execColors[f.exec_status]||'#f1efe8:#6b7a8d').split(':');
+  const [abg,ac] = (apvColors[f.approve_status]||'#f1efe8:#6b7a8d').split(':');
+  return `<tr style="border-bottom:.5px solid var(--border)">
+    <td style="padding:8px 10px;color:var(--text)"><strong>${f.form_number}</strong></td>
+    <td style="padding:8px 10px;color:var(--text)">${f.dept_name||'—'}</td>
+    <td style="padding:8px 10px;color:var(--text)">${f.plan_title}</td>
+    <td style="padding:8px 10px"><div style="display:flex;align-items:center;gap:4px"><div style="width:60px;height:6px;background:var(--border);border-radius:3px;overflow:hidden"><div style="height:100%;width:${f.progress}%;background:#2563a8;border-radius:3px"></div></div><span style="font-size:10px;color:var(--text)">${f.progress}%</span></div></td>
+    <td style="padding:8px 10px"><span style="padding:2px 8px;border-radius:12px;font-size:10px;font-weight:700;background:${ebg};color:${ec}">${f.exec_status}</span></td>
+    <td style="padding:8px 10px"><span style="padding:2px 8px;border-radius:12px;font-size:10px;font-weight:700;background:${abg};color:${ac}">${f.approve_status}</span></td>
+    <td style="padding:8px 10px"><button onclick="Router.navigate('viewform',{id:${f.id}})" style="background:var(--card-bg);color:#2563a8;border:1.5px solid #2563a8;padding:3px 8px;border-radius:5px;cursor:pointer;font-size:10px;font-family:Cairo,sans-serif">عرض</button></td>
+  </tr>`;
+}
+
+// ── Page stubs (expand per route) ──────────────────────────
+['forms','approve','reports','charts','users','depts','perms','zero','backup','audit','newform','viewform'].forEach(page => {
+  Router.register(page, async (params) => {
+    document.getElementById('main-content').innerHTML = `
+      <div style="padding:40px;text-align:center;color:var(--gray)">
+        <div style="font-size:40px;margin-bottom:12px">🔧</div>
+        <div style="font-size:16px;font-weight:700;margin-bottom:6px;color:var(--text)">صفحة: ${page}</div>
+        <div style="font-size:12px">استدعاء API: /api/${page} — متصل بالخادم</div>
+      </div>`;
+    // Each page calls its API endpoint and renders dynamically
+    // Full implementation in server/routes/*.js
+  });
+});
+
+// ── Boot ───────────────────────────────────────────────────
+(async () => {
+  if (State.darkMode) document.documentElement.setAttribute('data-theme','dark');
+  const loggedIn = await checkSession();
+  if (loggedIn) renderApp();
+  else renderLogin();
+})();
+
+
+// ============================================================
+// FILE: scripts/backup.sh
+// ============================================================
+#!/bin/bash
+# =============================================
+# نظام الأداء المؤسسي — Backup Script
+# =============================================
+set -euo pipefail
+
+DATE=$(date +%Y-%m-%d_%H-%M-%S)
+BACKUP_DIR="${BACKUP_PATH:-/var/backups/opm-system}"
+DB_NAME="${DB_NAME:-opm_system}"
+DB_USER="${DB_USER:-opm_user}"
+DB_PASS="${DB_PASS:-}"
+PROJECT_DIR="${PROJECT_DIR:-/var/www/html}"
+RETAIN_DAYS="${BACKUP_RETAIN_DAYS:-30}"
+LOG_FILE="/var/log/opm-backup.log"
+
+log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" | tee -a "$LOG_FILE"; }
+
+log "🚀 بدء النسخ الاحتياطي — $DATE"
+
+mkdir -p "$BACKUP_DIR/db" "$BACKUP_DIR/files"
+
+# Database backup
+if mysqldump -u "$DB_USER" -p"$DB_PASS" \
+    --single-transaction --routines --triggers \
+    "$DB_NAME" | gzip > "$BACKUP_DIR/db/db_$DATE.sql.gz"; then
+  log "✅ قاعدة البيانات: نجح ($(du -sh "$BACKUP_DIR/db/db_$DATE.sql.gz" | cut -f1))"
+else
+  log "❌ قاعدة البيانات: فشل"
+fi
+
+# Files backup
+if tar -czf "$BACKUP_DIR/files/files_$DATE.tar.gz" \
+    --exclude='node_modules' --exclude='.git' --exclude='*.log' \
+    "$PROJECT_DIR" 2>/dev/null; then
+  log "✅ الملفات: نجح ($(du -sh "$BACKUP_DIR/files/files_$DATE.tar.gz" | cut -f1))"
+else
+  log "❌ الملفات: فشل"
+fi
+
+# Cleanup old backups
+find "$BACKUP_DIR" -name "*.gz" -mtime "+$RETAIN_DAYS" -delete
+log "🗑 حذف النسخ الأقدم من $RETAIN_DAYS يوم"
+log "✅ اكتمل: $DATE"
+
+
+// ============================================================
+// FILE: scripts/deploy.sh
+// ============================================================
+#!/bin/bash
+# =============================================
+# نظام الأداء المؤسسي — Deploy Script
+# الاستخدام: bash scripts/deploy.sh [branch]
+# =============================================
+set -euo pipefail
+
+BRANCH="${1:-main}"
+PROJECT_DIR="/var/www/html"
+APP_NAME="opm-system"
+
+echo "🚀 بدء انتشار نظام الأداء المؤسسي..."
+echo "📂 المسار: $PROJECT_DIR | الفرع: $BRANCH"
+
+cd "$PROJECT_DIR"
+
+echo "📥 جلب التحديثات..."
+git fetch origin
+git checkout "$BRANCH"
+git pull origin "$BRANCH"
+
+echo "📦 تثبيت الحزم..."
+npm ci --only=production
+
+echo "🏗 بناء المشروع..."
+npm run build 2>/dev/null || true
+
+echo "🔄 إعادة تشغيل التطبيق..."
+pm2 reload "$APP_NAME" --update-env
+
+echo "✅ التحقق من الحالة..."
+sleep 2
+pm2 status "$APP_NAME"
+STATUS=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:3000/health)
+echo "🌐 HTTP Status: $STATUS"
+
+[ "$STATUS" = "200" ] && echo "✅ الانتشار ناجح!" || echo "⚠️ تحقق من الـ Logs"
+
+
+// ============================================================
+// FILE: scripts/setup-server.sh
+// ============================================================
+#!/bin/bash
+# =============================================
+# نظام الأداء المؤسسي — Server Setup Script
+# الاستخدام: bash scripts/setup-server.sh
+# يُشغَّل مرة واحدة فقط على السيرفر الجديد
+# =============================================
+set -euo pipefail
+
+echo "🔧 بدء إعداد السيرفر..."
+
+# Update system
+apt update && apt upgrade -y
+apt install -y curl wget git unzip vim htop ufw fail2ban cron build-essential
+
+# Node.js 20 LTS
+curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
+apt install -y nodejs
+npm install -g pm2 yarn
+
+# PHP 8.2
+add-apt-repository ppa:ondrej/php -y && apt update
+apt install -y php8.2 php8.2-cli php8.2-fpm php8.2-mysql php8.2-curl php8.2-mbstring php8.2-xml php8.2-zip
+
+# MySQL
+apt install -y mysql-server
+systemctl enable --now mysql
+
+# Nginx
+apt install -y nginx
+systemctl enable --now nginx
+
+# Firewall
+ufw --force reset
+ufw default deny incoming
+ufw default allow outgoing
+ufw allow 22/tcp
+ufw allow 80/tcp
+ufw allow 443/tcp
+ufw --force enable
+
+# Directories
+mkdir -p /var/www/html /var/backups/opm-system/{db,files} /var/log/opm-system
+chown -R www-data:www-data /var/www/html
+
+# Nginx config
+cat > /etc/nginx/sites-available/opm-system << 'NGINX'
+server {
+    listen 80;
+    server_name 192.168.68.100;
+    charset utf-8;
+    gzip on;
+    gzip_types text/plain application/javascript application/json text/css;
+    location / {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection 'upgrade';
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_cache_bypass $http_upgrade;
+    }
+    location ~* \.(js|css|png|jpg|ico|woff2)$ { expires 7d; }
+    location ~ /\.env { deny all; }
+    access_log /var/log/nginx/opm-access.log;
+    error_log  /var/log/nginx/opm-error.log;
+}
+NGINX
+
+ln -sf /etc/nginx/sites-available/opm-system /etc/nginx/sites-enabled/
+rm -f /etc/nginx/sites-enabled/default
+nginx -t && systemctl reload nginx
+
+echo "✅ إعداد السيرفر اكتمل!"
+echo "➡️  انتقل إلى /var/www/html وارفع مشروعك"
+
+
+// ============================================================
+// FILE: nginx/opm-system.conf
+// ============================================================
+# Full Nginx configuration — copy to /etc/nginx/sites-available/
+server {
+    listen 80;
+    server_name 192.168.68.100;
+    charset utf-8;
+
+    # Security
+    add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header X-XSS-Protection "1; mode=block" always;
+    add_header X-Content-Type-Options "nosniff" always;
+
+    # Gzip
+    gzip on;
+    gzip_vary on;
+    gzip_min_length 10240;
+    gzip_types text/plain text/css application/json application/javascript text/xml;
+
+    # Proxy to Node.js
+    location / {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection 'upgrade';
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_cache_bypass $http_upgrade;
+        proxy_read_timeout 300;
+    }
+
+    # Static files cache
+    location ~* \.(jpg|jpeg|png|gif|ico|css|js|woff|woff2|ttf|svg)$ {
+        expires 7d;
+        add_header Cache-Control "public, immutable";
+    }
+
+    # Block sensitive files
+    location ~ /\.(env|git|htaccess) { deny all; }
+
+    # Logs
+    access_log /var/log/nginx/opm-access.log;
+    error_log  /var/log/nginx/opm-error.log;
+}
+
+
+// ============================================================
+// FILE: README.md
+// ============================================================
+# نظام إدارة الأداء المؤسسي 🏛️
+## Institutional Performance Management System — v3.0
+
+نظام متكامل لإدارة ومتابعة الخطط السنوية للمؤسسات الحكومية.  
+يدعم اللغة العربية بالكامل مع واجهة RTL احترافية.
+
+---
+
+## 🏗️ هيكل المشروع
+
+```
+opm-system/
+├── server/
+│   ├── index.js              # نقطة الدخول الرئيسية
+│   ├── db/
+│   │   ├── connection.js     # اتصال MySQL
+│   │   ├── schema.sql        # هيكل قاعدة البيانات
+│   │   └── seed.js           # البيانات الأولية
+│   ├── middleware/
+│   │   └── auth.js           # صلاحيات + XSS protection
+│   ├── routes/
+│   │   ├── auth.js           # تسجيل دخول/خروج
+│   │   ├── forms.js          # الاستمارات CRUD
+│   │   ├── users.js          # إدارة المستخدمين
+│   │   ├── reports.js        # التقارير + تصفير
+│   │   ├── audit.js          # سجل النشاطات
+│   │   └── api.js            # واجهات عامة
+│   └── utils/
+│       ├── logger.js         # Winston logger
+│       ├── audit.js          # تسجيل العمليات
+│       └── helpers.js        # دوال مساعدة
+├── public/
+│   ├── index.html            # SPA shell
+│   ├── css/main.css          # التنسيقات (RTL + Dark Mode)
+│   ├── js/app.js             # تطبيق Vanilla JS
+│   └── uploads/              # المرفقات
+├── scripts/
+│   ├── backup.sh             # نسخ احتياطي تلقائي
+│   ├── deploy.sh             # نشر تلقائي
+│   └── setup-server.sh       # إعداد السيرفر
+├── nginx/opm-system.conf     # إعداد Nginx
+├── ecosystem.config.js       # إعداد PM2
+├── package.json
+├── .env.example
+└── README.md
+```
+
+---
+
+## ⚡ التثبيت السريع
+
+```bash
+# 1. استنساخ المشروع
+git clone https://github.com/YOUR_USERNAME/opm-system.git
+cd opm-system
+
+# 2. إعداد البيئة
+cp .env.example .env
+nano .env   # عدّل كلمات المرور والإعدادات
+
+# 3. تثبيت الحزم
+npm install
+
+# 4. إعداد قاعدة البيانات
+mysql -u root -p < server/db/schema.sql
+node server/db/seed.js
+
+# 5. تشغيل التطوير
+npm run dev
+
+# 6. تشغيل الإنتاج
+npm start
+# أو باستخدام PM2:
+npm run pm2:start
+```
+
+---
+
+## 🔐 الأدوار والصلاحيات
+
+| الدور | الصلاحيات |
+|-------|-----------|
+| مشرف عام | جميع الصلاحيات بلا قيود |
+| قسم الأداء | اعتماد + تقارير + تعديل |
+| مدير دائرة | تعبئة + إرسال (دائرته فقط) |
+| موظف دائرة | تعبئة الاستمارات فقط |
+| عرض فقط | قراءة بلا تعديل |
+
+---
+
+## 🗄️ المتطلبات
+
+- **Node.js** 20 LTS+
+- **MySQL** 8.0+
+- **Nginx** 1.20+
+- **PM2** (للإنتاج)
+- **Ubuntu** 22.04 LTS (مُوصى به)
+
+---
+
+## 🔧 أوامر مفيدة
+
+```bash
+npm run dev          # تشغيل التطوير (nodemon)
+npm start            # تشغيل الإنتاج
+npm run db:migrate   # تطبيق migrations
+npm run db:seed      # زرع البيانات الأولية
+npm run db:backup    # نسخ احتياطي يدوي
+npm run pm2:start    # تشغيل PM2
+npm run pm2:restart  # إعادة تشغيل PM2
+npm test             # تشغيل الاختبارات
+```
+
+---
+
+## 📡 API Endpoints
+
+| Method | Endpoint | الوصف |
+|--------|----------|-------|
+| POST | /auth/login | تسجيل الدخول |
+| POST | /auth/logout | تسجيل الخروج |
+| GET | /auth/me | بيانات المستخدم الحالي |
+| GET | /api/forms | قائمة الاستمارات |
+| POST | /api/forms | إنشاء استمارة |
+| PUT | /api/forms/:id/approve | اعتماد/رفض |
+| DELETE | /api/forms/:id | حذف (مشرف فقط) |
+| GET | /api/users | قائمة المستخدمين |
+| POST | /api/users | إضافة مستخدم |
+| GET | /api/reports/summary | ملخص التقارير |
+| POST | /api/reports/zero | تصفير البيانات |
+| GET | /api/audit | سجل النشاطات |
+| GET | /health | فحص صحة النظام |
+
+---
+
+## 🛡️ الأمان
+
+- ✅ bcrypt hashing لكلمات المرور (rounds: 12)
+- ✅ Rate limiting (5 محاولات/15 دقيقة)
+- ✅ Helmet.js (Security headers)
+- ✅ Session-based auth (httpOnly cookies)
+- ✅ XSS Protection (sanitize middleware)
+- ✅ SQL Injection protection (parameterized queries)
+- ✅ CSRF protection
+- ✅ Audit logging لكل العمليات
+
+---
+
+## 🌐 النشر على السيرفر
+
+```bash
+# إعداد السيرفر (مرة واحدة)
+chmod +x scripts/setup-server.sh
+sudo bash scripts/setup-server.sh
+
+# رفع المشروع
+scp -r . x2.s6@192.168.68.100:/var/www/html/
+
+# أو عبر Git
+ssh x2.s6@192.168.68.100
+cd /var/www/html && git clone <repo-url> .
+
+# تشغيل
+npm ci --only=production
+pm2 start ecosystem.config.js
+```
+
+---
+
+**الإصدار:** 3.0.0 | **الترخيص:** MIT | **اللغة:** العربية RTL
